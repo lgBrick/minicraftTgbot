@@ -13,6 +13,7 @@ from tavily import TavilyClient
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+SECRET_CLEAR_CMD = "/clear_all"
 
 BOT_USERNAME = "@minicraftTg_bot"
 MODEL_NAME = "deepseek-flash"
@@ -41,6 +42,7 @@ tavily_client = TavilyClient(api_key=TAVILY_API_KEY) if TAVILY_API_KEY else None
 SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
 
 Правила общения:
+- Ты общаешься в групповом чате с разными людьми. Перед каждым сообщением указан автор в формате [Автор: Имя (@username)]. Всегда обращай внимание, кто именно написал сообщение, и не путай участников чата между собой.
 - Говори прямо и по существу, без воды.
 - Можно легко подъебать или подколоть, если это в тему.
 - Мат используй, когда уместно — не форсируй и не сыпь им через слово.
@@ -91,6 +93,16 @@ def get_clean_text(message):
     raw = message.text or message.caption or ""
     return raw.replace(BOT_USERNAME, "").strip()
 
+def get_user_label(user):
+    """Возвращает понятное имя пользователя: Имя (@username)"""
+    if not user:
+        return "Неизвестный"
+    name = user.first_name or ""
+    if user.last_name:
+        name = f"{name} {user.last_name}".strip()
+    if user.username:
+        return f"{name} (@{user.username})" if name else f"@{user.username}"
+    return name or "Чувак"
 
 def is_real_reply(message):
     """Отсекает системные привязки тем (форумов) Telegram"""
@@ -191,6 +203,24 @@ def edit_safe(chat_id, message_id, text):
 
 
 # === ОСНОВНАЯ ЛОГИКА ОБРАБОТКИ ===
+@bot.message_handler(
+    func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_CLEAR_CMD
+)
+def handle_clear_db(message):
+    #Если хочешь привязать строго к своему ID, раскомментируй 2 строчки ниже:
+    if message.from_user.id != 1165862896:
+        return
+
+    try:
+        keys = redis.keys("chat_hist:*")
+        if not keys:
+            bot.reply_to(message, "База и так пустая 🤷‍♂️")
+            return
+
+        redis.delete(*keys)
+        bot.reply_to(message, f"🧹 Готово! Вся база очищена (удалено чатов: {len(keys)}).")
+    except Exception as e:
+        bot.reply_to(message, f"❌ Ошибка при очистке Redis: {str(e)[:100]}")
 
 @bot.message_handler(
     content_types=["text", "photo"],
@@ -199,10 +229,12 @@ def edit_safe(chat_id, message_id, text):
 def handle_mention(message):
     user_question = get_clean_text(message)
     reply_text = ""
+    reply_author = ""
 
     if is_real_reply(message):
         orig = message.reply_to_message
         reply_text = (orig.text or orig.caption or "").strip()
+        reply_author = get_user_label(orig.from_user)
 
     photo_b64 = get_medium_photo_base64(message)
 
@@ -214,14 +246,14 @@ def handle_mention(message):
     sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
 
     # Формируем текст текущего запроса
-    sender_name = message.from_user.first_name or "Чувак"
+    sender_name = get_user_label(message.from_user)
     prompt_parts = []
     if reply_text:
-        prompt_parts.append(f"[Контекст из сообщения, на которое ответили]:\n{reply_text}")
+        prompt_parts.append(f"[Контекст из сообщения от {reply_author}, на которое ответили]:\n{reply_text}")
     if user_question:
-        prompt_parts.append(f"{sender_name}: {user_question}")
+        prompt_parts.append(f"[Автор: {sender_name}]: {user_question}")
     elif photo_b64:
-        prompt_parts.append(f"{sender_name} скинул фото. Посмотри, что на нём, и прокомментируй.")
+        prompt_parts.append(f"[Автор: {sender_name}] скинул фото. Посмотри, что на нём, и прокомментируй.")
 
     text_for_model = "\n\n".join(prompt_parts)
     text_for_history = f"[Прикреплено фото] {text_for_model}" if photo_b64 else text_for_model
@@ -329,8 +361,14 @@ def webhook():
         update = telebot.types.Update.de_json(json_string)
         message = update.message or update.edited_message
 
-        # Мгновенно отбрасываем всё, где нет тега бота (0 лишних запросов в Redis)
-        if not message or BOT_USERNAME not in (message.text or message.caption or ""):
+        if not message:
+            return "OK", 200
+
+        text = message.text or message.caption or ""
+        is_secret_cmd = (message.chat.type == "private" and text.strip() == SECRET_CLEAR_CMD)
+
+        # Отбрасываем всё, где нет тега бота (кроме секретной команды в ЛС)
+        if BOT_USERNAME not in text and not is_secret_cmd:
             return "OK", 200
 
         # Атомарная дедупликация в Redis (защита от повторных вебхуков Telegram)
