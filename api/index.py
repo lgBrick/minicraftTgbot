@@ -7,11 +7,13 @@ import telebot
 from openai import OpenAI
 from flask import Flask, request
 from upstash_redis import Redis
-from duckduckgo_search import DDGS
+from tavily import TavilyClient
 
 # === КОНФИГУРАЦИЯ ===
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
 BOT_USERNAME = "@minicraftTg_bot"
 MODEL_NAME = "deepseek-flash"
 HISTORY_LIMIT = 50  # Храним последние 50 сообщений (вопросы к боту + его ответы)
@@ -31,6 +33,9 @@ redis = Redis(
     url=os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL"),
     token=os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN")
 )
+
+# Инициализация Tavily для поиска в интернете
+tavily_client = TavilyClient(api_key=TAVILY_API_KEY) if TAVILY_API_KEY else None
 
 # Статичный системный промпт (не менять динамически, чтобы работал автокэш DeepSeek)
 SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
@@ -58,7 +63,7 @@ TOOLS = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Поисковый запрос на русском или английском языке"
+                        "description": "Поисковый запрос. Если пользователь спрашивает на русском про новости, игры или события — пиши запрос на русском языке."
                     }
                 },
                 "required": ["query"]
@@ -123,16 +128,32 @@ def get_medium_photo_base64(message):
 
 
 def web_search(query):
-    """Быстрый поиск через DuckDuckGo"""
+    """Быстрый поиск через Tavily с готовой выжимкой и источниками"""
+    if not tavily_client:
+        return "Поиск не настроен: отсутствует TAVILY_API_KEY."
+
     try:
-        with DDGS(timeout=8) as ddgs:
-            results = list(ddgs.text(query, max_results=4))
-        if not results:
-            return "Ничего не найдено."
-        formatted = [f"- {r.get('title', '')}: {r.get('body', '')} ({r.get('href', '')})" for r in results]
-        return "\n".join(formatted)
+        response = tavily_client.search(
+            query=query,
+            search_depth="basic",
+            max_results=5,
+            include_answer=True
+        )
+
+        parts = []
+        # Tavily сразу отдаёт короткую сводку по найденным страницам
+        if response.get("answer"):
+            parts.append(f"Краткая сводка: {response['answer']}")
+
+        for r in response.get("results", []):
+            title = r.get("title", "")
+            content = r.get("content", "")
+            url = r.get("url", "")
+            parts.append(f"- {title}: {content} ({url})")
+
+        return "\n".join(parts) if parts else "Ничего не найдено."
     except Exception as e:
-        return f"Поиск временно недоступен: {str(e)[:80]}"
+        return f"Ошибка поиска Tavily: {str(e)[:80]}"
 
 
 def load_chat_history(chat_id):
@@ -235,11 +256,10 @@ def handle_mention(message):
 
         msg = response.choices[0].message
 
-        # Если модель решила погуглить
         # 1. Стандартный вызов инструмента от API
         if msg.tool_calls:
             messages.append(msg)
-            for tool_call in msg.tool_calls[:2]:
+            for tool_call in msg.tool_calls[:2]:  # Не больше 2 поисков за раз ради лимитов Vercel
                 if tool_call.function.name == "web_search":
                     args = json.loads(tool_call.function.arguments or "{}")
                     search_result = web_search(args.get("query", ""))

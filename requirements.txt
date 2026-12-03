@@ -2,4 +2,4 @@ pyTelegramBotAPI
 flask
 openai
 upstash-redis
-duckduckgo-search
+tavily-python
