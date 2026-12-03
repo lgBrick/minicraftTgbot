@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import base64
 import random
@@ -235,9 +236,10 @@ def handle_mention(message):
         msg = response.choices[0].message
 
         # Если модель решила погуглить
+        # 1. Стандартный вызов инструмента от API
         if msg.tool_calls:
             messages.append(msg)
-            for tool_call in msg.tool_calls[:2]:  # Не больше 2 поисков за раз ради лимитов Vercel
+            for tool_call in msg.tool_calls[:2]:
                 if tool_call.function.name == "web_search":
                     args = json.loads(tool_call.function.arguments or "{}")
                     search_result = web_search(args.get("query", ""))
@@ -247,13 +249,29 @@ def handle_mention(message):
                         "content": search_result
                     })
 
-            # Повторный запрос уже с результатами поиска
             response = client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=messages,
                 extra_body={"thinking": {"type": "disabled"}}
             )
             msg = response.choices[0].message
+
+        # 2. Подстраховка, если DeepSeek выплюнул сырую разметку DSML в текст
+        elif msg.content and "DSML" in msg.content and "web_search" in msg.content:
+            match = re.search(r'parameter name="query"[^>]*>(.*?)</', msg.content, re.DOTALL)
+            if match:
+                query = match.group(1).strip()
+                search_result = web_search(query)
+                messages.append({
+                    "role": "user",
+                    "content": f"[Результаты поиска по запросу «{query}»]:\n{search_result}\n\nОтветь пользователю на основе этих данных, без служебных тегов."
+                })
+                response = client.chat.completions.create(
+                    model=MODEL_NAME,
+                    messages=messages,
+                    extra_body={"thinking": {"type": "disabled"}}
+                )
+                msg = response.choices[0].message
 
         final_text = msg.content or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
 
