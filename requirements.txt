@@ -1,3 +1,5 @@
 pyTelegramBotAPI
-Flask
-google-generativeai
+flask
+openai
+upstash-redis
+duckduckgo-search

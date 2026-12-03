@@ -1,215 +1,307 @@
 import os
+import json
+import base64
 import random
 import telebot
-import google.generativeai as genai
+from openai import OpenAI
 from flask import Flask, request
-import time
+from upstash_redis import Redis
+from duckduckgo_search import DDGS
 
-# Инициализируем токены из переменных окружения Vercel
+# === КОНФИГУРАЦИЯ ===
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+BOT_USERNAME = "@minicraftTg_bot"
+MODEL_NAME = "deepseek-flash"
+HISTORY_LIMIT = 50  # Храним последние 50 сообщений (вопросы к боту + его ответы)
 
-# Инициализируем бота строго с параметром threaded=False для Serverless
+# Инициализация Telegram бота (strictly threaded=False для Serverless)
 bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 
-# УСКОРЕНИЕ: юзернейм бота
-BOT_USERNAME = "@minicraftTg_bot"
+# Инициализация DeepSeek через OpenAI SDK
+client = OpenAI(
+    api_key=DEEPSEEK_API_KEY,
+    base_url="https://api.deepseek.com",
+    timeout=25.0
+)
 
-# НАСТРОЙКА Gemini: используем тот идентификатор, который ты прописал
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel('gemini-flash-lite-latest')
+# Инициализация Upstash Redis (поддерживает оба варианта имён переменных Vercel)
+redis = Redis(
+    url=os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL"),
+    token=os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN")
+)
+
+# Статичный системный промпт (не менять динамически, чтобы работал автокэш DeepSeek)
+SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
+
+Правила общения:
+- Говори прямо и по существу, без воды.
+- Можно легко подъебать или подколоть, если это в тему.
+- Мат используй, когда уместно — не форсируй и не сыпь им через слово.
+- Живой сленг как в обычном мужском чате.
+- Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
+- Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
+- Если пользователь ответил на чужое сообщение/гайд — сначала опирайся на него; если там нет ответа, отвечай сам.
+- Если вопрос касается свежих новостей, курсов, погоды, цен, фактов или ты не уверен в актуальности — используй инструмент web_search.
+- Сразу по делу."""
+
+# Описание инструмента поиска для Function Calling
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Поиск актуальной информации в интернете (новости, цены, погода, факты, гайды).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Поисковый запрос на русском или английском языке"
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    }
+]
+
+THINKING_PHRASES = [
+    "Ща, секунду...",
+    "Ок, дай подумать...",
+    "Сейчас разберёмся...",
+    "Типичный ответ НПС",
+    "Ну и говно вопрос...",
+    "Интересный факт, я всегда покупаю парты, потому что...",
+    "Погоди, ща выдам...",
+    "Секунду, мозги включаю..."
+]
 
 
-def get_clean_question(message):
-    """Извлекает текст из сообщения или подписи, очищая его от тега бота"""
-    raw_text = message.text if message.text else message.caption
-    if not raw_text:
-        return ""
-    try:
-        return raw_text.replace(BOT_USERNAME, "").strip()
-    except Exception:
-        return raw_text.strip()
+# === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
+
+def get_clean_text(message):
+    """Извлекает текст или подпись и убирает тег бота"""
+    raw = message.text or message.caption or ""
+    return raw.replace(BOT_USERNAME, "").strip()
 
 
 def is_real_reply(message):
-    """Фильтр, отсекающий системные привязки тем (форумов) Telegram"""
+    """Отсекает системные привязки тем (форумов) Telegram"""
     if message.reply_to_message is None:
         return False
-    if getattr(message, 'message_thread_id', None) is not None:
-        if message.reply_to_message.message_id == message.message_thread_id:
-            return False
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id is not None and message.reply_to_message.message_id == thread_id:
+        return False
     return True
 
 
-def process_and_send(message, prompt):
+def get_medium_photo_base64(message):
     """
-    Отправляет мгновенную текстовую заглушку, запрашивает ответ у Gemini
-    и затем редактирует заглушку на готовый текст с указанием РЕАЛЬНОЙ версии модели.
+    Ищет фото в самом сообщении или в реплае.
+    Берёт среднее разрешение (~800px) и кодирует в base64.
     """
-    thinking_phrases = [
-        "Ща, секунду...",
-        "Ок, дай подумать...",
-        "Сейчас разберёмся...",
-        "Типичный ответ НПС",
-        "Ну и говно вопрос...",
-        "Интересный факт, я всегда покупаю парты, потому что...",
-        "Погоди, ща выдам...",
-        "Секунду, мозги включаю..."
-    ]
+    photos = None
+    if message.photo:
+        photos = message.photo
+    elif is_real_reply(message) and message.reply_to_message.photo:
+        photos = message.reply_to_message.photo
 
-    # Мгновенно отправляем заглушку в чат
-    sent_msg = bot.reply_to(message, random.choice(thinking_phrases))
+    if not photos:
+        return None
+
+    # Берём предпоследний размер (средняя детализация) для экономии времени и токенов
+    target_photo = photos[-2] if len(photos) >= 2 else photos[-1]
+    try:
+        file_info = bot.get_file(target_photo.file_id)
+        downloaded = bot.download_file(file_info.file_path)
+        return base64.b64encode(downloaded).decode("utf-8")
+    except Exception as e:
+        print(f"Ошибка загрузки фото: {e}")
+        return None
+
+
+def web_search(query):
+    """Быстрый поиск через DuckDuckGo"""
+    try:
+        with DDGS(timeout=8) as ddgs:
+            results = list(ddgs.text(query, max_results=4))
+        if not results:
+            return "Ничего не найдено."
+        formatted = [f"- {r.get('title', '')}: {r.get('body', '')} ({r.get('href', '')})" for r in results]
+        return "\n".join(formatted)
+    except Exception as e:
+        return f"Поиск временно недоступен: {str(e)[:80]}"
+
+
+def load_chat_history(chat_id):
+    """Загружает последние 50 сообщений чата из Redis"""
+    try:
+        raw_items = redis.lrange(f"chat_hist:{chat_id}", 0, HISTORY_LIMIT - 1)
+        return [json.loads(item) for item in raw_items] if raw_items else []
+    except Exception as e:
+        print(f"Ошибка чтения Redis: {e}")
+        return []
+
+
+def save_to_history(chat_id, user_text, assistant_text):
+    """Сохраняет пару (вопрос + ответ) в Redis и обрезает список до 50 сообщений"""
+    try:
+        key = f"chat_hist:{chat_id}"
+        user_entry = json.dumps({"role": "user", "content": user_text}, ensure_ascii=False)
+        bot_entry = json.dumps({"role": "assistant", "content": assistant_text}, ensure_ascii=False)
+
+        pipe = redis.pipeline()
+        pipe.rpush(key, user_entry, bot_entry)
+        pipe.ltrim(key, -HISTORY_LIMIT, -1)
+        pipe.expire(key, 60 * 60 * 24 * 14)  # Храним историю 14 дней неактивности
+        pipe.exec()
+    except Exception as e:
+        print(f"Ошибка записи в Redis: {e}")
+
+
+def edit_safe(chat_id, message_id, text):
+    """Редактирует сообщение с Markdown, при ошибке разметки шлёт обычным текстом"""
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown")
+    except Exception:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+
+
+# === ОСНОВНАЯ ЛОГИКА ОБРАБОТКИ ===
+
+@bot.message_handler(
+    content_types=["text", "photo"],
+    func=lambda m: BOT_USERNAME in (m.text or m.caption or "")
+)
+def handle_mention(message):
+    user_question = get_clean_text(message)
+    reply_text = ""
+
+    if is_real_reply(message):
+        orig = message.reply_to_message
+        reply_text = (orig.text or orig.caption or "").strip()
+
+    photo_b64 = get_medium_photo_base64(message)
+
+    # Если юзер просто тегнул бота без текста, без фото и без реплая
+    if not user_question and not photo_b64 and not reply_text:
+        bot.reply_to(message, "Привет! Задай вопрос, скинь фото или тегни меня в ответе на сообщение 💡")
+        return
+
+    sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
+
+    # Формируем текст текущего запроса
+    sender_name = message.from_user.first_name or "Чувак"
+    prompt_parts = []
+    if reply_text:
+        prompt_parts.append(f"[Контекст из сообщения, на которое ответили]:\n{reply_text}")
+    if user_question:
+        prompt_parts.append(f"{sender_name}: {user_question}")
+    elif photo_b64:
+        prompt_parts.append(f"{sender_name} скинул фото. Посмотри, что на нём, и прокомментируй.")
+
+    text_for_model = "\n\n".join(prompt_parts)
+    text_for_history = f"[Прикреплено фото] {text_for_model}" if photo_b64 else text_for_model
+
+    # Собираем текущий user-месседж (текст всегда идёт перед картинкой)
+    if photo_b64:
+        current_user_msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text_for_model},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{photo_b64}", "detail": "auto"}
+                }
+            ]
+        }
+    else:
+        current_user_msg = {"role": "user", "content": text_for_model}
+
+    # Собираем полный контекст: System (кэшируется) + История (кэшируется) + Текущий запрос
+    history = load_chat_history(message.chat.id)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
 
     try:
-        response = model.generate_content(prompt)
-        final_text = response.text if response.text else "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
-
-        bot.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=sent_msg.message_id,
-            text=final_text,
-            parse_mode='Markdown'
+        # Первый запрос к DeepSeek (Thinking Mode отключен)
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=TOOLS,
+            extra_body={"thinking": {"type": "disabled"}}
         )
+
+        msg = response.choices[0].message
+
+        # Если модель решила погуглить
+        if msg.tool_calls:
+            messages.append(msg)
+            for tool_call in msg.tool_calls[:2]:  # Не больше 2 поисков за раз ради лимитов Vercel
+                if tool_call.function.name == "web_search":
+                    args = json.loads(tool_call.function.arguments or "{}")
+                    search_result = web_search(args.get("query", ""))
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": search_result
+                    })
+
+            # Повторный запрос уже с результатами поиска
+            response = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=messages,
+                extra_body={"thinking": {"type": "disabled"}}
+            )
+            msg = response.choices[0].message
+
+        final_text = msg.content or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
+
+        # Сохраняем в Redis и отправляем ответ
+        save_to_history(message.chat.id, text_for_history, final_text)
+        edit_safe(message.chat.id, sent_msg.message_id, final_text)
 
     except Exception as e:
-        error_text = str(e)
-
-        # Перехватываем лимиты (429)
-        if "429" in error_text or "Quota" in error_text:
-            reply_text = "⚠️ Бля, Гугл прикрыл лавочку. Я упёрся в лимит запросов. Подожди немного, пусть счетчик обнулится, и попробуй снова."
-
-        # Перехватываем бан ключа (403)
-        elif "403" in error_text or "denied" in error_text:
-            reply_text = "🚫 Пиздец, Гугл заблокировал мой доступ. Админ, иди меняй API-ключ."
-
-        # Заглушка для любых других неизвестных ошибок (обрезаем длинный текст)
+        err = str(e).lower()
+        if "429" in err or "rate_limit" in err:
+            err_msg = "⚠️ Бля, упёрся в лимит запросов DeepSeek. Подожди немного и попробуй снова."
+        elif "402" in err or "balance" in err or "insufficient" in err:
+            err_msg = "💸 Бабки на балансе DeepSeek кончились. Админ, иди закинь пару баксов на API."
+        elif "401" in err or "403" in err or "authentication" in err:
+            err_msg = "🚫 DeepSeek не пускает по ключу. Админ, проверь DEEPSEEK_API_KEY."
         else:
-            reply_text = f"❌ Какая-то неведомая хуйня сломалась в мозгах: {error_text[:100]}..."
+            err_msg = f"❌ Какая-то неведомая хуйня сломалась в мозгах: {str(e)[:100]}..."
 
-        bot.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=sent_msg.message_id,
-            text=reply_text
-        )
+        edit_safe(message.chat.id, sent_msg.message_id, err_msg)
 
 
-# === РЕЖИМ 1: Ответ на реплай (Гайд ИЛИ Контекст диалога) ===
-@bot.message_handler(
-    func=lambda message: (
-            is_real_reply(message) and
-            (BOT_USERNAME in (message.text or "") or BOT_USERNAME in (message.caption or ""))
-    )
-)
-def handle_guide_reply(message):
-    user_question = get_clean_question(message)
+# === ВЕБХУК FLASK ДЛЯ VERCEL ===
 
-    original_msg = message.reply_to_message
-    guide_text = original_msg.text if original_msg.text else original_msg.caption
-
-    if not guide_text:
-        bot.reply_to(message, "⚠️ Чтобы я мог ответить, в исходном сообщении должен быть текст или описание!")
-        return
-
-    prompt = f"""
-    Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
-
-    Вот сообщение, на которое человек ответил:
-    {guide_text}
-
-    А вот что он спросил:
-    {user_question}
-
-    Как работать:
-    - Сначала посмотри на исходное сообщение. Если там есть полезный ответ или гайд — опирайся на него.
-    - Если в исходном сообщении ничего нужного нет — просто отвечай по своим знаниям.
-    - Говори прямо и по существу, без воды.
-    - Можно легко подъебать или подколоть, если это в тему.
-    - Мат используй, когда уместно — не форсируй.
-    - Живой сленг как в обычном мужском чате.
-    - Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
-    - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
-    - Сразу по делу.
-    """
-
-    process_and_send(message, prompt)
-
-
-# === РЕЖИМ 2: Свободное общение (просто тег в чате, БЕЗ реплая) ===
-@bot.message_handler(
-    func=lambda message: (
-            not is_real_reply(message) and
-            (BOT_USERNAME in (message.text or "") or BOT_USERNAME in (message.caption or ""))
-    )
-)
-def handle_free_chat(message):
-    user_question = get_clean_question(message)
-
-    if not user_question:
-        bot.reply_to(message, "Привет! Задай мне вопрос или тегни в ответе на гайд, чтобы я помог разобраться! 💡")
-        return
-
-    prompt = f"""
-    Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
-
-    Пользователь спросил:
-    {user_question}
-
-    Правила:
-    - Говори прямо и по существу, без воды.
-    - Можно легко подъебать или подколоть, если это в тему.
-    - Мат используй, когда уместно — не форсируй и не сыпь им через слово.
-    - Живой сленг как в обычном мужском чате.
-    - Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
-    - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
-    - Сразу по делу.
-    """
-
-    process_and_send(message, prompt)
-
-
-# Окружение Flask для Vercel
 app = Flask(__name__)
 
-# На самом верху файла, где импорты, добавь:
-# import time
 
-# Хранилище для обработанных сообщений (работает пока жив инстанс Vercel)
-PROCESSED_MESSAGES = {}
-
-
-@app.route('/', methods=['POST'])
+@app.route("/", methods=["POST"])
 def webhook():
-    if request.headers.get('content-type') == 'application/json':
-        try:
-            json_string = request.get_data().decode('utf-8')
-            update = telebot.types.Update.de_json(json_string)
+    if request.headers.get("content-type") != "application/json":
+        return "Forbidden", 403
 
-            # Проверяем, есть ли вообще сообщение в апдейте
-            message = update.message or update.edited_message or (
-                update.callback_query.message if update.callback_query else None)
+    try:
+        json_string = request.get_data().decode("utf-8")
+        update = telebot.types.Update.de_json(json_string)
+        message = update.message or update.edited_message
 
-            if message:
-                msg_key = f"{message.chat.id}:{message.message_id}"
-                current_time = time.time()
+        # Мгновенно отбрасываем всё, где нет тега бота (0 лишних запросов в Redis)
+        if not message or BOT_USERNAME not in (message.text or message.caption or ""):
+            return "OK", 200
 
-                # Если это сообщение мы уже видели в последние 30 секунд — игнорим спам Телеграма
-                if msg_key in PROCESSED_MESSAGES and (current_time - PROCESSED_MESSAGES[msg_key]) < 30:
-                    print(f"🛑 Заблочен дубликат сообщения: {msg_key}")
-                    return 'OK', 200  # Говорим Телеге, что всё ок, чтобы она отстала
+        # Атомарная дедупликация в Redis (защита от повторных вебхуков Telegram)
+        dedup_key = f"dedup:{message.chat.id}:{message.message_id}"
+        if not redis.set(dedup_key, "1", nx=True, ex=60):
+            return "OK", 200
 
-                # Запоминаем сообщение
-                PROCESSED_MESSAGES[msg_key] = current_time
+        bot.process_new_updates([update])
 
-                # Очищаем старый кэш, чтобы память не забивать (оставляем последние 50 запросов)
-                if len(PROCESSED_MESSAGES) > 50:
-                    oldest_key = min(PROCESSED_MESSAGES, key=PROCESSED_MESSAGES.get)
-                    PROCESSED_MESSAGES.pop(oldest_key)
+    except Exception as e:
+        print(f"Ошибка вебхука: {e}")
 
-            # Передаем апдейт боту на обработку
-            bot.process_new_updates([update])
-
-        except Exception as e:
-            print(f"Ошибка вебхука: {e}")
-
-        return 'OK', 200
-    return 'Forbidden', 403
+    return "OK", 200
