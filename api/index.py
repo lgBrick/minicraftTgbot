@@ -281,6 +281,7 @@ app = Flask(__name__)
 
 
 @app.route("/", methods=["POST"])
+@app.route("/api/index.py", methods=["POST"])
 def webhook():
     if request.headers.get("content-type") != "application/json":
         return "Forbidden", 403
