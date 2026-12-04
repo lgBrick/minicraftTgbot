@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import html
 import base64
 import random
 from datetime import datetime, timezone, timedelta
@@ -23,7 +25,7 @@ bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com",
-    timeout=50.0
+    timeout=40.0
 )
 
 redis = Redis(
@@ -43,11 +45,12 @@ SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечае�
 - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
 - Если пользователь ответил на чужое сообщение/гайд — сначала опирайся на него; если там нет ответа, отвечай сам.
 - СТРОГОЕ ПРАВИЛО ПО ПОИСКУ: запрещено отвечать по памяти на вопросы про свежие новости, игровые ивенты, расписания, текущие сезоны, курсы, погоду или актуальные факты. Всегда используй встроенный поиск в интернете (deepseek_web_search), перепроверяй свежие даты и никогда не спрашивай разрешения погуглить — просто ищи и выдавай точный ответ. Если в сообщении есть ссылка — прочитай её через deepseek_read_url.
-- Сразу по делу."""
+- ТОЧНОСТЬ ВРЕМЕНИ: при переводе времени из ET/UTC в МСК внимательно сверяй переход через полночь (например, вечер 4 декабря в США — это уже ночь 5 декабря по МСК) и сравнивай с текущим временем МСК, чтобы не писать про будущие события «уже прошло».
+- ФОРМАТИРОВАНИЕ ДЛЯ TELEGRAM: категорически запрещено использовать Markdown-таблицы (символы |) и заголовки с решётками (###). Оформляй списки аккуратно через • или —, важное выделяй жирным через **текст**. Если ответ получается длинным (больше 10–12 строк, гайд или подробное расписание) — оборачивай длинную часть в сворачиваемую цитату через теги [QUOTE]...[/QUOTE], чтобы не засорять чат."""
 
-# Официальная передача серверных инструментов и Thinking Mode через extra_body (по документации DeepSeek)
+# Быстрый встроенный поиск и чтение ссылок без тяжёлых размышлений
 DEEPSEEK_EXTRA_BODY = {
-    "thinking": {"type": "enabled"},
+    "thinking": {"type": "disabled"},
     "tools": [
         {"type": "deepseek_web_search"},
         {"type": "deepseek_read_url"}
@@ -68,8 +71,45 @@ THINKING_PHRASES = [
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
+def extract_full_text(message):
+    """Извлекает весь доступный текст из сообщения, цитаты, превью или встроенной статьи Telegram"""
+    if not message:
+        return ""
+    parts = []
+    main_text = (message.text or message.caption or "").strip()
+    if main_text:
+        parts.append(main_text)
+
+    # 1. Выделенная цитата из статьи или сообщения при ответе
+    quote = getattr(message, "quote", None)
+    if quote and getattr(quote, "text", None):
+        parts.append(f"[Выделенный фрагмент]: {quote.text.strip()}")
+
+    # 2. Ссылка из превью (Instant View / Telegraph)
+    link_preview = getattr(message, "link_preview_options", None)
+    if link_preview and getattr(link_preview, "url", None) and link_preview.url not in main_text:
+        parts.append(f"[Ссылка на статью]: {link_preview.url}")
+
+    # 3. Сырой словарь сообщения (если Telegram передал данные статьи в доп. полях)
+    try:
+        raw_dict = message.to_dict() if hasattr(message, "to_dict") else {}
+        for key in ("article", "web_page", "story"):
+            block = raw_dict.get(key)
+            if isinstance(block, dict):
+                title = block.get("title") or ""
+                desc = block.get("description") or block.get("text") or ""
+                url = block.get("url") or ""
+                extra = " — ".join(x for x in [title, desc, url] if x)
+                if extra and extra not in main_text:
+                    parts.append(f"[Данные из вложения {key}]: {extra}")
+    except Exception:
+        pass
+
+    return "\n".join(parts).strip()
+
+
 def get_clean_text(message):
-    raw = message.text or message.caption or ""
+    raw = extract_full_text(message)
     return raw.replace(BOT_USERNAME, "").strip()
 
 
@@ -137,9 +177,26 @@ def save_to_history(chat_id, user_text, assistant_text):
         print(f"Ошибка записи в Redis: {e}")
 
 
+def format_for_telegram_html(text):
+    """Переводит разметку в надёжный HTML для Telegram (включая сворачиваемые цитаты)"""
+    escaped = html.escape(text)
+    escaped = re.sub(r'(?m)^#{1,6}\s+(.+)$', r'<b>\1</b>', escaped)
+    escaped = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', escaped)
+    escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
+    escaped = re.sub(
+        r'\[QUOTE\](.*?)\[/QUOTE\]',
+        lambda m: f'<blockquote expandable>{m.group(1).strip()}</blockquote>',
+        escaped,
+        flags=re.DOTALL
+    )
+    return escaped
+
+
 def edit_safe(chat_id, message_id, text):
+    """Редактирует сообщение в HTML, при ошибке шлёт чистый текст"""
     try:
-        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown")
+        html_text = format_for_telegram_html(text)
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=html_text, parse_mode="HTML")
     except Exception:
         bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
 
@@ -176,8 +233,18 @@ def handle_mention(message):
 
     if is_real_reply(message):
         orig = message.reply_to_message
-        reply_text = (orig.text or orig.caption or "").strip()
+        reply_text = extract_full_text(orig)
         reply_author = get_user_label(orig.from_user)
+
+        # Если ответили на встроенную статью Telegram без выделенной цитаты, текст которой Bot API не передал
+        has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
+        if not reply_text and not orig.photo and not has_quote:
+            reply_text = (
+                "[Пользователь ответил на сообщение или встроенную статью Telegram, "
+                "но Telegram Bot API не передал её содержимое боту. "
+                "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
+                "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
+            )
 
     photo_b64 = get_medium_photo_base64(message)
 
@@ -213,23 +280,25 @@ def handle_mention(message):
     else:
         current_user_msg = {"role": "user", "content": text_for_model}
 
-    # Передаём актуальную дату и время по МСК
-    msk_now = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
+    # Передаём актуальную дату и время по МСК с днём недели
+    days_ru = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+    msk_dt = datetime.now(timezone(timedelta(hours=3)))
+    day_name = days_ru[msk_dt.weekday()]
+    msk_now = f"{day_name}, {msk_dt.strftime('%d.%m.%Y %H:%M МСК')}"
+
     dynamic_system_prompt = (
         f"{SYSTEM_PROMPT}\n\n"
         f"Актуальная дата и время сейчас: {msk_now}. "
-        f"Учитывай эту дату при поиске и проверке расписаний."
+        f"Строго сравнивай время событий с этим моментом."
     )
 
     history = load_chat_history(message.chat.id)
     messages = [{"role": "system", "content": dynamic_system_prompt}] + history + [current_user_msg]
 
     try:
-        # reasoning_effort="low" включает Deep Thinking Search без лишнего расхода токенов и задержек
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
-            reasoning_effort="low",
             extra_body=DEEPSEEK_EXTRA_BODY
         )
 
