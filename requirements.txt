@@ -2,4 +2,3 @@ pyTelegramBotAPI
 flask
 openai
 upstash-redis
-tavily-python

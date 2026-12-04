@@ -1,19 +1,18 @@
 import os
-import re
 import json
 import base64
 import random
+from datetime import datetime, timezone, timedelta
 import telebot
 from openai import OpenAI
 from flask import Flask, request
 from upstash_redis import Redis
-from tavily import TavilyClient
 
 # === КОНФИГУРАЦИЯ ===
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 SECRET_CLEAR_CMD = "/clear_all"
+# ADMIN_ID = 123456789  # Раскомментируй и впиши свой ID для защиты команды очистки
 
 BOT_USERNAME = "@minicraftTg_bot"
 MODEL_NAME = "deepseek-flash"
@@ -26,19 +25,16 @@ bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com",
-    timeout=25.0
+    timeout=45.0
 )
 
-# Инициализация Upstash Redis (поддерживает оба варианта имён переменных Vercel)
+# Инициализация Upstash Redis
 redis = Redis(
     url=os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL"),
     token=os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN")
 )
 
-# Инициализация Tavily для поиска в интернете
-tavily_client = TavilyClient(api_key=TAVILY_API_KEY) if TAVILY_API_KEY else None
-
-# Статичный системный промпт (не менять динамически, чтобы работал автокэш DeepSeek)
+# Системный промпт
 SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
 
 Правила общения:
@@ -50,29 +46,8 @@ SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечае�
 - Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
 - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
 - Если пользователь ответил на чужое сообщение/гайд — сначала опирайся на него; если там нет ответа, отвечай сам.
-- Если вопрос касается свежих новостей, курсов, погоды, цен, фактов или ты не уверен в актуальности — используй инструмент web_search.
+- Если вопрос касается свежих новостей, ивентов в играх, расписаний, курсов, погоды или фактов — обязательно используй встроенный поиск в интернете. Если с первого запроса нашлись только старые слухи, добей вторым запросом с учётом текущей даты (в том числе на английском, если речь про западную игру).
 - Сразу по делу."""
-
-# Описание инструмента поиска для Function Calling
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Поиск актуальной информации в интернете (новости, цены, погода, факты, гайды).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Поисковый запрос. Если пользователь спрашивает на русском про новости, игры или события — пиши запрос на русском языке."
-                    }
-                },
-                "required": ["query"]
-            }
-        }
-    }
-]
 
 THINKING_PHRASES = [
     "Ща, секунду...",
@@ -93,6 +68,7 @@ def get_clean_text(message):
     raw = message.text or message.caption or ""
     return raw.replace(BOT_USERNAME, "").strip()
 
+
 def get_user_label(user):
     """Возвращает понятное имя пользователя: Имя (@username)"""
     if not user:
@@ -103,6 +79,7 @@ def get_user_label(user):
     if user.username:
         return f"{name} (@{user.username})" if name else f"@{user.username}"
     return name or "Чувак"
+
 
 def is_real_reply(message):
     """Отсекает системные привязки тем (форумов) Telegram"""
@@ -115,10 +92,7 @@ def is_real_reply(message):
 
 
 def get_medium_photo_base64(message):
-    """
-    Ищет фото в самом сообщении или в реплае.
-    Берёт среднее разрешение (~800px) и кодирует в base64.
-    """
+    """Ищет фото в сообщении или реплае и кодирует в base64"""
     photos = None
     if message.photo:
         photos = message.photo
@@ -128,7 +102,6 @@ def get_medium_photo_base64(message):
     if not photos:
         return None
 
-    # Берём предпоследний размер (средняя детализация) для экономии времени и токенов
     target_photo = photos[-2] if len(photos) >= 2 else photos[-1]
     try:
         file_info = bot.get_file(target_photo.file_id)
@@ -137,35 +110,6 @@ def get_medium_photo_base64(message):
     except Exception as e:
         print(f"Ошибка загрузки фото: {e}")
         return None
-
-
-def web_search(query):
-    """Быстрый поиск через Tavily с готовой выжимкой и источниками"""
-    if not tavily_client:
-        return "Поиск не настроен: отсутствует TAVILY_API_KEY."
-
-    try:
-        response = tavily_client.search(
-            query=query,
-            search_depth="basic",
-            max_results=5,
-            include_answer=True
-        )
-
-        parts = []
-        # Tavily сразу отдаёт короткую сводку по найденным страницам
-        if response.get("answer"):
-            parts.append(f"Краткая сводка: {response['answer']}")
-
-        for r in response.get("results", []):
-            title = r.get("title", "")
-            content = r.get("content", "")
-            url = r.get("url", "")
-            parts.append(f"- {title}: {content} ({url})")
-
-        return "\n".join(parts) if parts else "Ничего не найдено."
-    except Exception as e:
-        return f"Ошибка поиска Tavily: {str(e)[:80]}"
 
 
 def load_chat_history(chat_id):
@@ -188,7 +132,7 @@ def save_to_history(chat_id, user_text, assistant_text):
         pipe = redis.pipeline()
         pipe.rpush(key, user_entry, bot_entry)
         pipe.ltrim(key, -HISTORY_LIMIT, -1)
-        pipe.expire(key, 60 * 60 * 24 * 14)  # Храним историю 14 дней неактивности
+        pipe.expire(key, 60 * 60 * 24 * 14)
         pipe.exec()
     except Exception as e:
         print(f"Ошибка записи в Redis: {e}")
@@ -203,13 +147,13 @@ def edit_safe(chat_id, message_id, text):
 
 
 # === ОСНОВНАЯ ЛОГИКА ОБРАБОТКИ ===
+
 @bot.message_handler(
     func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_CLEAR_CMD
 )
 def handle_clear_db(message):
-    #Если хочешь привязать строго к своему ID, раскомментируй 2 строчки ниже:
-    if message.from_user.id != 1165862896:
-        return
+    # if message.from_user.id != ADMIN_ID:
+    #     return
 
     try:
         keys = redis.keys("chat_hist:*")
@@ -221,6 +165,7 @@ def handle_clear_db(message):
         bot.reply_to(message, f"🧹 Готово! Вся база очищена (удалено чатов: {len(keys)}).")
     except Exception as e:
         bot.reply_to(message, f"❌ Ошибка при очистке Redis: {str(e)[:100]}")
+
 
 @bot.message_handler(
     content_types=["text", "photo"],
@@ -238,14 +183,12 @@ def handle_mention(message):
 
     photo_b64 = get_medium_photo_base64(message)
 
-    # Если юзер просто тегнул бота без текста, без фото и без реплая
     if not user_question and not photo_b64 and not reply_text:
         bot.reply_to(message, "Привет! Задай вопрос, скинь фото или тегни меня в ответе на сообщение 💡")
         return
 
     sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
 
-    # Формируем текст текущего запроса
     sender_name = get_user_label(message.from_user)
     prompt_parts = []
     if reply_text:
@@ -258,76 +201,40 @@ def handle_mention(message):
     text_for_model = "\n\n".join(prompt_parts)
     text_for_history = f"[Прикреплено фото] {text_for_model}" if photo_b64 else text_for_model
 
-    # Собираем текущий user-месседж (текст всегда идёт перед картинкой)
+    # Формат входного сообщения для Responses API
     if photo_b64:
         current_user_msg = {
             "role": "user",
             "content": [
-                {"type": "text", "text": text_for_model},
+                {"type": "input_text", "text": text_for_model},
                 {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{photo_b64}", "detail": "auto"}
+                    "type": "input_image",
+                    "image_url": f"data:image/jpeg;base64,{photo_b64}"
                 }
             ]
         }
     else:
         current_user_msg = {"role": "user", "content": text_for_model}
 
-    # Собираем полный контекст: System (кэшируется) + История (кэшируется) + Текущий запрос
+    # Актуальная дата по МСК
+    msk_now = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
+    instructions = f"{SYSTEM_PROMPT}\n\nАктуальная дата и время сейчас: {msk_now}."
+
     history = load_chat_history(message.chat.id)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
+    input_messages = history + [current_user_msg]
 
     try:
-        # Первый запрос к DeepSeek (Thinking Mode отключен)
-        response = client.chat.completions.create(
+        # Запрос через Responses API со встроенным серверным поиском DeepSeek
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=messages,
-            tools=TOOLS,
+            instructions=instructions,
+            input=input_messages,
+            tools=[{"type": "web_search"}],
             extra_body={"thinking": {"type": "disabled"}}
         )
 
-        msg = response.choices[0].message
+        final_text = (response.output_text or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
 
-        # 1. Стандартный вызов инструмента от API
-        if msg.tool_calls:
-            messages.append(msg)
-            for tool_call in msg.tool_calls[:2]:  # Не больше 2 поисков за раз ради лимитов Vercel
-                if tool_call.function.name == "web_search":
-                    args = json.loads(tool_call.function.arguments or "{}")
-                    search_result = web_search(args.get("query", ""))
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": search_result
-                    })
-
-            response = client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=messages,
-                extra_body={"thinking": {"type": "disabled"}}
-            )
-            msg = response.choices[0].message
-
-        # 2. Подстраховка, если DeepSeek выплюнул сырую разметку DSML в текст
-        elif msg.content and "DSML" in msg.content and "web_search" in msg.content:
-            match = re.search(r'parameter name="query"[^>]*>(.*?)</', msg.content, re.DOTALL)
-            if match:
-                query = match.group(1).strip()
-                search_result = web_search(query)
-                messages.append({
-                    "role": "user",
-                    "content": f"[Результаты поиска по запросу «{query}»]:\n{search_result}\n\nОтветь пользователю на основе этих данных, без служебных тегов."
-                })
-                response = client.chat.completions.create(
-                    model=MODEL_NAME,
-                    messages=messages,
-                    extra_body={"thinking": {"type": "disabled"}}
-                )
-                msg = response.choices[0].message
-
-        final_text = msg.content or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
-
-        # Сохраняем в Redis и отправляем ответ
         save_to_history(message.chat.id, text_for_history, final_text)
         edit_safe(message.chat.id, sent_msg.message_id, final_text)
 
@@ -340,7 +247,7 @@ def handle_mention(message):
         elif "401" in err or "403" in err or "authentication" in err:
             err_msg = "🚫 DeepSeek не пускает по ключу. Админ, проверь DEEPSEEK_API_KEY."
         else:
-            err_msg = f"❌ Какая-то неведомая хуйня сломалась в мозгах: {str(e)[:100]}..."
+            err_msg = f"❌ Какая-то неведомая хуйня сломалась в мозгах: {str(e)[:120]}..."
 
         edit_safe(message.chat.id, sent_msg.message_id, err_msg)
 
@@ -367,11 +274,9 @@ def webhook():
         text = message.text or message.caption or ""
         is_secret_cmd = (message.chat.type == "private" and text.strip() == SECRET_CLEAR_CMD)
 
-        # Отбрасываем всё, где нет тега бота (кроме секретной команды в ЛС)
         if BOT_USERNAME not in text and not is_secret_cmd:
             return "OK", 200
 
-        # Атомарная дедупликация в Redis (защита от повторных вебхуков Telegram)
         dedup_key = f"dedup:{message.chat.id}:{message.message_id}"
         if not redis.set(dedup_key, "1", nx=True, ex=60):
             return "OK", 200
