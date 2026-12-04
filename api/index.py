@@ -23,7 +23,7 @@ bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com",
-    timeout=45.0
+    timeout=50.0
 )
 
 redis = Redis(
@@ -42,14 +42,17 @@ SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечае�
 - Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
 - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
 - Если пользователь ответил на чужое сообщение/гайд — сначала опирайся на него; если там нет ответа, отвечай сам.
-- Если вопрос касается свежих новостей, ивентов в играх, расписаний, курсов, погоды или фактов — используй встроенный поиск в интернете (deepseek_web_search). Если в сообщении есть ссылка — прочитай её через deepseek_read_url.
+- СТРОГОЕ ПРАВИЛО ПО ПОИСКУ: запрещено отвечать по памяти на вопросы про свежие новости, игровые ивенты, расписания, текущие сезоны, курсы, погоду или актуальные факты. Всегда используй встроенный поиск в интернете (deepseek_web_search), перепроверяй свежие даты и никогда не спрашивай разрешения погуглить — просто ищи и выдавай точный ответ. Если в сообщении есть ссылка — прочитай её через deepseek_read_url.
 - Сразу по делу."""
 
-# Официальные серверные инструменты DeepSeek
-DEEPSEEK_TOOLS = [
-    {"type": "deepseek_web_search"},
-    {"type": "deepseek_read_url"}
-]
+# Официальная передача серверных инструментов и Thinking Mode через extra_body (по документации DeepSeek)
+DEEPSEEK_EXTRA_BODY = {
+    "thinking": {"type": "enabled"},
+    "tools": [
+        {"type": "deepseek_web_search"},
+        {"type": "deepseek_read_url"}
+    ]
+}
 
 THINKING_PHRASES = [
     "Ща, секунду...",
@@ -141,7 +144,7 @@ def edit_safe(chat_id, message_id, text):
         bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
 
 
-# === ОСНОВНАЯ ЛОГИКА ОБРАБОТКИ ===
+# === ОБРАБОТЧИКИ TELEGRAM ===
 
 @bot.message_handler(
     func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_CLEAR_CMD
@@ -210,24 +213,24 @@ def handle_mention(message):
     else:
         current_user_msg = {"role": "user", "content": text_for_model}
 
-    # Актуальная дата и время по МСК
+    # Передаём актуальную дату и время по МСК
     msk_now = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
     dynamic_system_prompt = (
         f"{SYSTEM_PROMPT}\n\n"
         f"Актуальная дата и время сейчас: {msk_now}. "
-        f"Опирайся на эту дату при поиске актуальных новостей и расписаний."
+        f"Учитывай эту дату при поиске и проверке расписаний."
     )
 
     history = load_chat_history(message.chat.id)
     messages = [{"role": "system", "content": dynamic_system_prompt}] + history + [current_user_msg]
 
     try:
-        # Вызов Chat Completions с серверными инструментами DeepSeek
+        # reasoning_effort="low" включает Deep Thinking Search без лишнего расхода токенов и задержек
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
-            tools=DEEPSEEK_TOOLS,
-            extra_body={"thinking": {"type": "disabled"}}
+            reasoning_effort="low",
+            extra_body=DEEPSEEK_EXTRA_BODY
         )
 
         msg = response.choices[0].message
