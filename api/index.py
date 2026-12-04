@@ -12,29 +12,25 @@ from upstash_redis import Redis
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 SECRET_CLEAR_CMD = "/clear_all"
-# ADMIN_ID = 123456789  # Раскомментируй и впиши свой ID для защиты команды очистки
+ADMIN_ID = 1165862896
 
 BOT_USERNAME = "@minicraftTg_bot"
 MODEL_NAME = "deepseek-flash"
-HISTORY_LIMIT = 50  # Храним последние 50 сообщений (вопросы к боту + его ответы)
+HISTORY_LIMIT = 50
 
-# Инициализация Telegram бота (strictly threaded=False для Serverless)
 bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 
-# Инициализация DeepSeek через OpenAI SDK
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com",
     timeout=45.0
 )
 
-# Инициализация Upstash Redis
 redis = Redis(
     url=os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL"),
     token=os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN")
 )
 
-# Системный промпт
 SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечаешь честно, по делу и без лишней сладости.
 
 Правила общения:
@@ -46,8 +42,14 @@ SYSTEM_PROMPT = """Ты — свой пацан в телеге. Отвечае�
 - Не будь токсичным и не унижай, но и добреньким придурком тоже не прикидывайся.
 - Никаких «я ИИ», «как языковая модель», «к сожалению» и прочей хуйни.
 - Если пользователь ответил на чужое сообщение/гайд — сначала опирайся на него; если там нет ответа, отвечай сам.
-- Если вопрос касается свежих новостей, ивентов в играх, расписаний, курсов, погоды или фактов — обязательно используй встроенный поиск в интернете. Если с первого запроса нашлись только старые слухи, добей вторым запросом с учётом текущей даты (в том числе на английском, если речь про западную игру).
+- Если вопрос касается свежих новостей, ивентов в играх, расписаний, курсов, погоды или фактов — используй встроенный поиск в интернете (deepseek_web_search). Если в сообщении есть ссылка — прочитай её через deepseek_read_url.
 - Сразу по делу."""
+
+# Официальные серверные инструменты DeepSeek
+DEEPSEEK_TOOLS = [
+    {"type": "deepseek_web_search"},
+    {"type": "deepseek_read_url"}
+]
 
 THINKING_PHRASES = [
     "Ща, секунду...",
@@ -64,13 +66,11 @@ THINKING_PHRASES = [
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
 def get_clean_text(message):
-    """Извлекает текст или подпись и убирает тег бота"""
     raw = message.text or message.caption or ""
     return raw.replace(BOT_USERNAME, "").strip()
 
 
 def get_user_label(user):
-    """Возвращает понятное имя пользователя: Имя (@username)"""
     if not user:
         return "Неизвестный"
     name = user.first_name or ""
@@ -82,7 +82,6 @@ def get_user_label(user):
 
 
 def is_real_reply(message):
-    """Отсекает системные привязки тем (форумов) Telegram"""
     if message.reply_to_message is None:
         return False
     thread_id = getattr(message, "message_thread_id", None)
@@ -92,7 +91,6 @@ def is_real_reply(message):
 
 
 def get_medium_photo_base64(message):
-    """Ищет фото в сообщении или реплае и кодирует в base64"""
     photos = None
     if message.photo:
         photos = message.photo
@@ -113,7 +111,6 @@ def get_medium_photo_base64(message):
 
 
 def load_chat_history(chat_id):
-    """Загружает последние 50 сообщений чата из Redis"""
     try:
         raw_items = redis.lrange(f"chat_hist:{chat_id}", 0, HISTORY_LIMIT - 1)
         return [json.loads(item) for item in raw_items] if raw_items else []
@@ -123,7 +120,6 @@ def load_chat_history(chat_id):
 
 
 def save_to_history(chat_id, user_text, assistant_text):
-    """Сохраняет пару (вопрос + ответ) в Redis и обрезает список до 50 сообщений"""
     try:
         key = f"chat_hist:{chat_id}"
         user_entry = json.dumps({"role": "user", "content": user_text}, ensure_ascii=False)
@@ -139,7 +135,6 @@ def save_to_history(chat_id, user_text, assistant_text):
 
 
 def edit_safe(chat_id, message_id, text):
-    """Редактирует сообщение с Markdown, при ошибке разметки шлёт обычным текстом"""
     try:
         bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, parse_mode="Markdown")
     except Exception:
@@ -152,8 +147,8 @@ def edit_safe(chat_id, message_id, text):
     func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_CLEAR_CMD
 )
 def handle_clear_db(message):
-    # if message.from_user.id != ADMIN_ID:
-    #     return
+    if message.from_user.id != ADMIN_ID:
+        return
 
     try:
         keys = redis.keys("chat_hist:*")
@@ -201,39 +196,42 @@ def handle_mention(message):
     text_for_model = "\n\n".join(prompt_parts)
     text_for_history = f"[Прикреплено фото] {text_for_model}" if photo_b64 else text_for_model
 
-    # Формат входного сообщения для Responses API
     if photo_b64:
         current_user_msg = {
             "role": "user",
             "content": [
-                {"type": "input_text", "text": text_for_model},
+                {"type": "text", "text": text_for_model},
                 {
-                    "type": "input_image",
-                    "image_url": f"data:image/jpeg;base64,{photo_b64}"
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{photo_b64}", "detail": "auto"}
                 }
             ]
         }
     else:
         current_user_msg = {"role": "user", "content": text_for_model}
 
-    # Актуальная дата по МСК
+    # Актуальная дата и время по МСК
     msk_now = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
-    instructions = f"{SYSTEM_PROMPT}\n\nАктуальная дата и время сейчас: {msk_now}."
+    dynamic_system_prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"Актуальная дата и время сейчас: {msk_now}. "
+        f"Опирайся на эту дату при поиске актуальных новостей и расписаний."
+    )
 
     history = load_chat_history(message.chat.id)
-    input_messages = history + [current_user_msg]
+    messages = [{"role": "system", "content": dynamic_system_prompt}] + history + [current_user_msg]
 
     try:
-        # Запрос через Responses API со встроенным серверным поиском DeepSeek
-        response = client.responses.create(
+        # Вызов Chat Completions с серверными инструментами DeepSeek
+        response = client.chat.completions.create(
             model=MODEL_NAME,
-            instructions=instructions,
-            input=input_messages,
-            tools=[{"type": "web_search"}],
+            messages=messages,
+            tools=DEEPSEEK_TOOLS,
             extra_body={"thinking": {"type": "disabled"}}
         )
 
-        final_text = (response.output_text or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
+        msg = response.choices[0].message
+        final_text = (msg.content or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
 
         save_to_history(message.chat.id, text_for_history, final_text)
         edit_safe(message.chat.id, sent_msg.message_id, final_text)
