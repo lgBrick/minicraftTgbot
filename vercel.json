@@ -13,8 +13,9 @@ from upstash_redis import Redis
 # === КОНФИГУРАЦИЯ ===
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")  # Задайте в переменных окружения Vercel и в setWebhook
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 SECRET_CLEAR_CMD = "/clear_all"
+SECRET_STATS_CMD = "/db_stats"
 ADMIN_ID = 1165862896
 
 BOT_USERNAME = "@minicraftTg_bot"
@@ -168,6 +169,23 @@ def load_chat_history(chat_id):
         return []
 
 
+def _normalize_for_match(text):
+    """Убирает разметку и пробелы для надёжного сравнения текста из Telegram и Redis"""
+    cleaned = re.sub(r'\[/?QUOTE\]|[*`#_\s]+', '', text or '')
+    return cleaned.lower()
+
+
+def is_in_assistant_history(reply_text, history):
+    """Проверяет, есть ли сообщение бота в текущей истории Redis"""
+    probe = _normalize_for_match(reply_text)[:80]
+    if len(probe) < 10:
+        return False
+    for item in history:
+        if item.get("role") == "assistant" and probe in _normalize_for_match(item.get("content", "")):
+            return True
+    return False
+
+
 def truncate_for_history(text, limit=HISTORY_ITEM_MAX_CHARS):
     if len(text) <= limit:
         return text
@@ -283,10 +301,35 @@ def handle_clear_db(message):
 
 
 @bot.message_handler(
+    func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_STATS_CMD
+)
+def handle_db_stats(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    try:
+        lines = []
+        cursor = 0
+        while True:
+            cursor, keys = redis.scan(cursor=cursor, match="chat_hist:*", count=100)
+            for k in keys:
+                length = redis.llen(k)
+                lines.append(f"• {k} — {length} сообщ.")
+            if int(cursor) == 0:
+                break
+
+        text = "\n".join(lines) if lines else "База пустая 🤷‍♂️"
+        bot.reply_to(message, text)
+    except Exception as e:
+        bot.reply_to(message, f"❌ Ошибка чтения Redis: {str(e)[:100]}")
+
+
+@bot.message_handler(
     content_types=["text", "photo"],
     func=lambda m: BOT_USERNAME_LOWER in (m.text or m.caption or "").lower()
 )
 def handle_mention(message):
+    history = load_chat_history(message.chat.id)
     user_question = get_clean_text(message)
     reply_text = ""
     reply_author = ""
@@ -296,14 +339,23 @@ def handle_mention(message):
         reply_text = extract_full_text(orig)
         reply_author = get_user_label(orig.from_user)
 
-        has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
-        if not reply_text and not orig.photo and not has_quote:
-            reply_text = (
-                "[Пользователь ответил на сообщение или встроенную статью Telegram, "
-                "но Telegram Bot API не передал её содержимое боту. "
-                "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
-                "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
-            )
+        orig_username = (getattr(orig.from_user, "username", None) or "").lower()
+        is_reply_to_self = bool(
+            orig.from_user and orig.from_user.is_bot and orig_username == BOT_USERNAME_LOWER.lstrip("@")
+        )
+
+        # Если ответили на сообщение самого бота и оно ЕЩЁ ЕСТЬ в Redis — не дублируем его
+        if is_reply_to_self and reply_text and is_in_assistant_history(reply_text, history):
+            reply_text = ""
+        else:
+            has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
+            if not reply_text and not orig.photo and not has_quote:
+                reply_text = (
+                    "[Пользователь ответил на сообщение или встроенную статью Telegram, "
+                    "но Telegram Bot API не передал её содержимое боту. "
+                    "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
+                    "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
+                )
 
     photo_b64 = get_medium_photo_base64(message)
 
@@ -345,7 +397,6 @@ def handle_mention(message):
         current_user_msg = {"role": "user", "content": text_for_model}
 
     # SYSTEM_PROMPT статичный + история с пакетной очисткой -> стабильный Cache Hit
-    history = load_chat_history(message.chat.id)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
 
     try:
@@ -410,7 +461,10 @@ def webhook():
             return "OK", 200
 
         text = message.text or message.caption or ""
-        is_secret_cmd = (message.chat.type == "private" and text.strip() == SECRET_CLEAR_CMD)
+        is_secret_cmd = (
+            message.chat.type == "private"
+            and text.strip() in (SECRET_CLEAR_CMD, SECRET_STATS_CMD)
+        )
 
         if BOT_USERNAME_LOWER not in text.lower() and not is_secret_cmd:
             return "OK", 200
