@@ -1,4 +1,4 @@
-import os
+513202import os
 import re
 import json
 import html
@@ -13,19 +13,27 @@ from upstash_redis import Redis
 # === КОНФИГУРАЦИЯ ===
 TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 SECRET_CLEAR_CMD = "/clear_all"
+SECRET_STATS_CMD = "/db_stats"
 ADMIN_ID = 1165862896
 
 BOT_USERNAME = "@minicraftTg_bot"
+BOT_USERNAME_LOWER = BOT_USERNAME.lower()
 MODEL_NAME = "deepseek-flash"
-HISTORY_LIMIT = 40  # 12 последних пар «вопрос–ответ», чтобы не тащить старый шум
+
+# Пакетная очистка истории для сохранения автокэша DeepSeek (Prefix Caching)
+HISTORY_MAX = 32   # Порог, при котором режем историю (16 пар)
+HISTORY_KEEP = 16  # Сколько оставляем после среза (8 пар)
+HISTORY_ITEM_MAX_CHARS = 1500  # Обрезка «простыней» перед записью в Redis
+MAX_OUTPUT_TOKENS = 1500
 
 bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com",
-    timeout=40.0
+    timeout=45.0  # Запас 15 сек до maxDuration: 60 в vercel.json
 )
 
 redis = Redis(
@@ -109,7 +117,7 @@ def extract_full_text(message):
 
 def get_clean_text(message):
     raw = extract_full_text(message)
-    return raw.replace(BOT_USERNAME, "").strip()
+    return re.sub(re.escape(BOT_USERNAME), "", raw, flags=re.IGNORECASE).strip()
 
 
 def get_user_label(user):
@@ -154,24 +162,57 @@ def get_medium_photo_base64(message):
 
 def load_chat_history(chat_id):
     try:
-        raw_items = redis.lrange(f"chat_hist:{chat_id}", 0, HISTORY_LIMIT - 1)
+        raw_items = redis.lrange(f"chat_hist:{chat_id}", 0, -1)
         return [json.loads(item) for item in raw_items] if raw_items else []
     except Exception as e:
         print(f"Ошибка чтения Redis: {e}")
         return []
 
 
+def _normalize_for_match(text):
+    """Убирает разметку и пробелы для надёжного сравнения текста из Telegram и Redis"""
+    cleaned = re.sub(r'\[/?QUOTE\]|[*`#_\s]+', '', text or '')
+    return cleaned.lower()
+
+
+def is_in_assistant_history(reply_text, history):
+    """Проверяет, есть ли сообщение бота в текущей истории Redis"""
+    probe = _normalize_for_match(reply_text)[:80]
+    if len(probe) < 10:
+        return False
+    for item in history:
+        if item.get("role") == "assistant" and probe in _normalize_for_match(item.get("content", "")):
+            return True
+    return False
+
+
+def truncate_for_history(text, limit=HISTORY_ITEM_MAX_CHARS):
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "… [обрезано]"
+
+
 def save_to_history(chat_id, user_text, assistant_text):
     try:
         key = f"chat_hist:{chat_id}"
-        user_entry = json.dumps({"role": "user", "content": user_text}, ensure_ascii=False)
-        bot_entry = json.dumps({"role": "assistant", "content": assistant_text}, ensure_ascii=False)
+        user_entry = json.dumps(
+            {"role": "user", "content": truncate_for_history(user_text)},
+            ensure_ascii=False
+        )
+        bot_entry = json.dumps(
+            {"role": "assistant", "content": truncate_for_history(assistant_text)},
+            ensure_ascii=False
+        )
 
         pipe = redis.pipeline()
         pipe.rpush(key, user_entry, bot_entry)
-        pipe.ltrim(key, -HISTORY_LIMIT, -1)
+        pipe.llen(key)
         pipe.expire(key, 60 * 60 * 24 * 14)
-        pipe.exec()
+        _, current_len, _ = pipe.exec()
+
+        # Пакетная очистка: режем только при превышении порога, чтобы не сбрасывать кэш на каждом шаге
+        if current_len > HISTORY_MAX:
+            redis.ltrim(key, -HISTORY_KEEP, -1)
     except Exception as e:
         print(f"Ошибка записи в Redis: {e}")
 
@@ -191,13 +232,43 @@ def format_for_telegram_html(text):
     return escaped
 
 
+def split_text_chunks(text, max_len=3900):
+    """Разбивает длинный текст на части по переносам строк, чтобы не превысить лимит Telegram (4096)"""
+    if len(text) <= max_len:
+        return [text]
+    chunks = []
+    while len(text) > max_len:
+        split_at = text.rfind("\n", 0, max_len)
+        if split_at == -1:
+            split_at = max_len
+        chunks.append(text[:split_at].strip())
+        text = text[split_at:].strip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 def edit_safe(chat_id, message_id, text):
-    """Редактирует сообщение в HTML, при ошибке шлёт чистый текст"""
+    """Редактирует сообщение в HTML; при превышении лимита разбивает на несколько сообщений"""
+    chunks = split_text_chunks(text, max_len=3900)
+
+    first_chunk = chunks[0]
     try:
-        html_text = format_for_telegram_html(text)
+        html_text = format_for_telegram_html(first_chunk)
+        if len(html_text) > 4096:
+            raise ValueError("HTML text exceeds Telegram 4096 limit")
         bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=html_text, parse_mode="HTML")
     except Exception:
-        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=first_chunk[:4096])
+
+    for extra_chunk in chunks[1:]:
+        try:
+            html_extra = format_for_telegram_html(extra_chunk)
+            if len(html_extra) > 4096:
+                raise ValueError("HTML text exceeds Telegram 4096 limit")
+            bot.send_message(chat_id=chat_id, text=html_extra, parse_mode="HTML")
+        except Exception:
+            bot.send_message(chat_id=chat_id, text=extra_chunk[:4096])
 
 
 # === ОБРАБОТЧИКИ TELEGRAM ===
@@ -210,22 +281,55 @@ def handle_clear_db(message):
         return
 
     try:
-        keys = redis.keys("chat_hist:*")
-        if not keys:
+        deleted_count = 0
+        cursor = 0
+        while True:
+            cursor, keys = redis.scan(cursor=cursor, match="chat_hist:*", count=100)
+            if keys:
+                redis.delete(*keys)
+                deleted_count += len(keys)
+            if int(cursor) == 0:
+                break
+
+        if deleted_count == 0:
             bot.reply_to(message, "База и так пустая 🤷‍♂️")
             return
 
-        redis.delete(*keys)
-        bot.reply_to(message, f"🧹 Готово! Вся база очищена (удалено чатов: {len(keys)}).")
+        bot.reply_to(message, f"🧹 Готово! Вся база очищена (удалено чатов: {deleted_count}).")
     except Exception as e:
         bot.reply_to(message, f"❌ Ошибка при очистке Redis: {str(e)[:100]}")
 
 
 @bot.message_handler(
+    func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_STATS_CMD
+)
+def handle_db_stats(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    try:
+        lines = []
+        cursor = 0
+        while True:
+            cursor, keys = redis.scan(cursor=cursor, match="chat_hist:*", count=100)
+            for k in keys:
+                length = redis.llen(k)
+                lines.append(f"• {k} — {length} сообщ.")
+            if int(cursor) == 0:
+                break
+
+        text = "\n".join(lines) if lines else "База пустая 🤷‍♂️"
+        bot.reply_to(message, text)
+    except Exception as e:
+        bot.reply_to(message, f"❌ Ошибка чтения Redis: {str(e)[:100]}")
+
+
+@bot.message_handler(
     content_types=["text", "photo"],
-    func=lambda m: BOT_USERNAME in (m.text or m.caption or "")
+    func=lambda m: BOT_USERNAME_LOWER in (m.text or m.caption or "").lower()
 )
 def handle_mention(message):
+    history = load_chat_history(message.chat.id)
     user_question = get_clean_text(message)
     reply_text = ""
     reply_author = ""
@@ -235,14 +339,23 @@ def handle_mention(message):
         reply_text = extract_full_text(orig)
         reply_author = get_user_label(orig.from_user)
 
-        has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
-        if not reply_text and not orig.photo and not has_quote:
-            reply_text = (
-                "[Пользователь ответил на сообщение или встроенную статью Telegram, "
-                "но Telegram Bot API не передал её содержимое боту. "
-                "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
-                "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
-            )
+        orig_username = (getattr(orig.from_user, "username", None) or "").lower()
+        is_reply_to_self = bool(
+            orig.from_user and orig.from_user.is_bot and orig_username == BOT_USERNAME_LOWER.lstrip("@")
+        )
+
+        # Если ответили на сообщение самого бота и оно ЕЩЁ ЕСТЬ в Redis — не дублируем его
+        if is_reply_to_self and reply_text and is_in_assistant_history(reply_text, history):
+            reply_text = ""
+        else:
+            has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
+            if not reply_text and not orig.photo and not has_quote:
+                reply_text = (
+                    "[Пользователь ответил на сообщение или встроенную статью Telegram, "
+                    "но Telegram Bot API не передал её содержимое боту. "
+                    "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
+                    "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
+                )
 
     photo_b64 = get_medium_photo_base64(message)
 
@@ -283,16 +396,27 @@ def handle_mention(message):
     else:
         current_user_msg = {"role": "user", "content": text_for_model}
 
-    # SYSTEM_PROMPT статичный + история с зафиксированным временем каждого сообщения -> стабильный Cache Hit
-    history = load_chat_history(message.chat.id)
+    # SYSTEM_PROMPT статичный + история с пакетной очисткой -> стабильный Cache Hit
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
 
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
+            max_tokens=MAX_OUTPUT_TOKENS,
             extra_body=DEEPSEEK_EXTRA_BODY
         )
+
+        # Логируем расход токенов и попадания в кэш в логах Vercel
+        usage = getattr(response, "usage", None)
+        if usage:
+            cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
+            cache_miss = getattr(usage, "prompt_cache_miss_tokens", None)
+            print(
+                f"[Usage chat={message.chat.id}] "
+                f"prompt={usage.prompt_tokens} (hit={cache_hit}, miss={cache_miss}), "
+                f"completion={usage.completion_tokens}, total={usage.total_tokens}"
+            )
 
         msg = response.choices[0].message
         final_text = (msg.content or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
@@ -322,21 +446,27 @@ app = Flask(__name__)
 @app.route("/", methods=["POST"])
 @app.route("/api/index.py", methods=["POST"])
 def webhook():
-    if request.headers.get("content-type") != "application/json":
+    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        return "Forbidden", 403
+
+    if not request.is_json:
         return "Forbidden", 403
 
     try:
         json_string = request.get_data().decode("utf-8")
         update = telebot.types.Update.de_json(json_string)
-        message = update.message or update.edited_message
+        message = update.message
 
         if not message:
             return "OK", 200
 
         text = message.text or message.caption or ""
-        is_secret_cmd = (message.chat.type == "private" and text.strip() == SECRET_CLEAR_CMD)
+        is_secret_cmd = (
+            message.chat.type == "private"
+            and text.strip() in (SECRET_CLEAR_CMD, SECRET_STATS_CMD)
+        )
 
-        if BOT_USERNAME not in text and not is_secret_cmd:
+        if BOT_USERNAME_LOWER not in text.lower() and not is_secret_cmd:
             return "OK", 200
 
         dedup_key = f"dedup:{message.chat.id}:{message.message_id}"
