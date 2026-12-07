@@ -4,6 +4,7 @@ import json
 import html
 import base64
 import random
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
@@ -85,6 +86,25 @@ THINKING_PHRASES = [
 
 # === ПАРСИНГ СООБЩЕНИЙ И ВСТРОЕННЫХ СТАТЕЙ (RICH MESSAGE) ===
 
+def _safe_text(val):
+    """Безопасно извлекает строку из str, dict (TextWithEntities/RichText) или list без AttributeError"""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        for key in ("text", "caption", "summary", "title", "description"):
+            if key in val and val[key]:
+                extracted = _safe_text(val[key])
+                if extracted:
+                    return extracted
+        return ""
+    if isinstance(val, list):
+        parts = [_safe_text(item) for item in val]
+        return " ".join(p for p in parts if p).strip()
+    return str(val).strip()
+
+
 def _get_raw_dict(message, raw_msg=None):
     """Возвращает сырой словарь сообщения (приоритет у оригинального JSON из вебхука)"""
     if isinstance(raw_msg, dict):
@@ -118,17 +138,18 @@ def _extract_rich_block_segments(blocks):
         return segments
 
     def add_text(value):
-        cleaned = (value or "").strip()
+        cleaned = _safe_text(value)
         if cleaned:
             segments.append({"type": "text", "text": cleaned})
 
     for block in blocks:
         if not isinstance(block, dict):
+            add_text(block)
             continue
 
-        b_type = block.get("type", "")
-        text = (block.get("text") or "").strip()
-        caption = (block.get("caption") or "").strip()
+        b_type = _safe_text(block.get("type")).lower()
+        text = _safe_text(block.get("text"))
+        caption = _safe_text(block.get("caption"))
 
         if b_type == "photo":
             fid = _pick_medium_file_id(block.get("photo"))
@@ -143,46 +164,54 @@ def _extract_rich_block_segments(blocks):
             if text:
                 add_text(f"```\n{text}\n```")
         elif b_type == "list":
-            for item in block.get("items", []):
-                if not isinstance(item, dict):
-                    continue
-                label = item.get("label") or "•"
-                item_segs = _extract_rich_block_segments(item.get("blocks", []))
-                if not item_segs:
-                    item_text = (item.get("text") or "").strip()
-                    if item_text:
-                        add_text(f"{label} {item_text}")
-                else:
-                    labeled = False
-                    for seg in item_segs:
-                        if seg["type"] == "text" and not labeled:
-                            segments.append({"type": "text", "text": f"{label} {seg['text']}"})
-                            labeled = True
-                        else:
-                            segments.append(seg)
+            items = block.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        add_text(item)
+                        continue
+                    label = _safe_text(item.get("label")) or "•"
+                    item_segs = _extract_rich_block_segments(item.get("blocks", []))
+                    if not item_segs:
+                        item_text = _safe_text(item.get("text"))
+                        if item_text:
+                            add_text(f"{label} {item_text}")
+                    else:
+                        labeled = False
+                        for seg in item_segs:
+                            if seg["type"] == "text" and not labeled:
+                                segments.append({"type": "text", "text": f"{label} {seg['text']}"})
+                                labeled = True
+                            else:
+                                segments.append(seg)
         elif b_type == "table":
             rows_lines = []
-            for row in block.get("rows", []):
-                cells = row.get("cells", []) if isinstance(row, dict) else row
-                if not isinstance(cells, list):
-                    continue
-                row_texts = []
-                for cell in cells:
-                    if isinstance(cell, dict):
-                        cell_segs = _extract_rich_block_segments(cell.get("blocks", []))
-                        c_text = " ".join(
-                            s["text"] if s["type"] == "text" else (s.get("caption") or "[Фото]")
-                            for s in cell_segs
-                        )
-                    else:
-                        c_text = str(cell)
-                    row_texts.append(c_text.replace("\n", " ").strip())
-                if any(row_texts):
-                    rows_lines.append(" | ".join(row_texts))
+            rows = block.get("rows")
+            if isinstance(rows, list):
+                for row in rows:
+                    cells = row.get("cells", []) if isinstance(row, dict) else row
+                    if not isinstance(cells, list):
+                        continue
+                    row_texts = []
+                    for cell in cells:
+                        if isinstance(cell, dict):
+                            cell_segs = _extract_rich_block_segments(cell.get("blocks", []))
+                            if cell_segs:
+                                c_text = " ".join(
+                                    s["text"] if s["type"] == "text" else (s.get("caption") or "[Фото]")
+                                    for s in cell_segs
+                                )
+                            else:
+                                c_text = _safe_text(cell)
+                        else:
+                            c_text = _safe_text(cell)
+                        row_texts.append(c_text.replace("\n", " ").strip())
+                    if any(row_texts):
+                        rows_lines.append(" | ".join(row_texts))
             if rows_lines:
                 add_text("\n".join(rows_lines))
         elif b_type == "details":
-            summary = (block.get("summary") or "").strip()
+            summary = _safe_text(block.get("summary"))
             if summary:
                 add_text(summary)
             segments.extend(_extract_rich_block_segments(block.get("blocks", [])))
@@ -190,7 +219,7 @@ def _extract_rich_block_segments(blocks):
             if text or caption:
                 add_text(text or caption)
             if "blocks" in block:
-                segments.extend(_extract_rich_block_segments(block["blocks"]))
+                segments.extend(_extract_rich_block_segments(block.get("blocks")))
 
     return segments
 
@@ -206,9 +235,11 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
     raw_dict = _get_raw_dict(message, raw_msg)
     segments = []
 
-    main_text = ((getattr(message, "text", None) or getattr(message, "caption", None) or "") if message else "").strip()
+    main_text = _safe_text(
+        (getattr(message, "text", None) or getattr(message, "caption", None)) if message else None
+    )
     if not main_text:
-        main_text = (raw_dict.get("text") or raw_dict.get("caption") or "").strip()
+        main_text = _safe_text(raw_dict.get("text") or raw_dict.get("caption"))
     if main_text:
         segments.append({"type": "text", "text": main_text})
 
@@ -222,23 +253,28 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
     # Встроенная статья Telegram (rich_message)
     rich = raw_dict.get("rich_message")
     if isinstance(rich, dict):
-        rich_segs = _extract_rich_block_segments(rich.get("blocks", []))
-        segments.extend(rich_segs)
-        if rich.get("is_partial"):
-            segments.append({
-                "type": "text",
-                "text": "[Статья слишком длинная — Telegram передал боту только начало]"
-            })
+        try:
+            rich_segs = _extract_rich_block_segments(rich.get("blocks", []))
+            segments.extend(rich_segs)
+            if rich.get("is_partial"):
+                segments.append({
+                    "type": "text",
+                    "text": "[Статья слишком длинная — Telegram передал боту только начало]"
+                })
+        except Exception as e:
+            print(f"Ошибка парсинга rich_message: {e}")
 
     # Выделенная цитата
     quote = getattr(message, "quote", None) if message else None
-    quote_text = (getattr(quote, "text", None) or (raw_dict.get("quote") or {}).get("text") or "").strip()
+    quote_text = _safe_text(getattr(quote, "text", None) or (raw_dict.get("quote") or {}).get("text"))
     if quote_text:
         segments.append({"type": "text", "text": f"[Выделенный фрагмент]: {quote_text}"})
 
     # Превью ссылки
     link_preview = getattr(message, "link_preview_options", None) if message else None
-    preview_url = getattr(link_preview, "url", None) or (raw_dict.get("link_preview_options") or {}).get("url")
+    preview_url = _safe_text(
+        getattr(link_preview, "url", None) or (raw_dict.get("link_preview_options") or {}).get("url")
+    )
     if preview_url and preview_url not in main_text:
         segments.append({"type": "text", "text": f"[Ссылка]: {preview_url}"})
 
@@ -246,9 +282,9 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
     for key in ("article", "web_page", "story"):
         block = raw_dict.get(key)
         if isinstance(block, dict):
-            title = block.get("title") or ""
-            desc = block.get("description") or block.get("text") or ""
-            url = block.get("url") or ""
+            title = _safe_text(block.get("title"))
+            desc = _safe_text(block.get("description") or block.get("text"))
+            url = _safe_text(block.get("url"))
             extra = " — ".join(x for x in (title, desc, url) if x)
             if extra and extra not in main_text:
                 segments.append({"type": "text", "text": f"[Данные из вложения {key}]: {extra}"})
@@ -334,7 +370,6 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
     1) content для DeepSeek API (чередование текста с маркерами [Фото #N] и самих изображений);
     2) text_for_history — текстовую версию с маркерами [Фото #N] для сохранения в Redis.
     """
-    # Собираем первые max_photos фото для параллельной загрузки
     photo_ids_to_fetch = []
     photo_seen = 0
     for seg in segments:
@@ -361,7 +396,8 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
     for seg in segments:
         if seg["type"] == "text":
             text_buffer.append(seg["text"])
-            history_lines.append(seg["text"])
+            if not seg.get("skip_history"):
+                history_lines.append(seg["text"])
         elif seg["type"] == "photo":
             photo_index += 1
             caption = (seg.get("caption") or "").strip()
@@ -370,19 +406,22 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
             if photo_index > max_photos:
                 marker = f"[{label_base} — не загружено из-за лимита {max_photos} фото]"
                 text_buffer.append(marker)
-                history_lines.append(marker)
+                if not seg.get("skip_history"):
+                    history_lines.append(marker)
                 continue
 
             b64 = downloaded_map.get(seg["file_id"])
             if not b64:
                 marker = f"[{label_base} — не удалось загрузить]"
                 text_buffer.append(marker)
-                history_lines.append(marker)
+                if not seg.get("skip_history"):
+                    history_lines.append(marker)
                 continue
 
             marker = f"[{label_base}]"
             text_buffer.append(marker)
-            history_lines.append(marker)
+            if not seg.get("skip_history"):
+                history_lines.append(marker)
             flush_text_buffer()
 
             content_blocks.append({
@@ -395,7 +434,10 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
     text_for_history = "\n".join(history_lines).strip()
 
     if attached_photos == 0:
-        return text_for_history, text_for_history
+        plain_for_model = "\n".join(
+            b["text"] for b in content_blocks if b.get("type") == "text"
+        ).strip()
+        return plain_for_model, text_for_history
 
     return content_blocks, text_for_history
 
@@ -409,23 +451,6 @@ def load_chat_history(chat_id):
     except Exception as e:
         print(f"Ошибка чтения Redis: {e}")
         return []
-
-
-def _normalize_for_match(text):
-    """Убирает разметку и пробелы для надёжного сравнения текста из Telegram и Redis"""
-    cleaned = re.sub(r'\[(?:/)?QUOTE\]|[*`#_\s]+', '', text or '')
-    return cleaned.lower()
-
-
-def is_in_assistant_history(reply_text, history):
-    """Проверяет, есть ли сообщение бота в текущей истории Redis"""
-    probe = _normalize_for_match(reply_text)[:80]
-    if len(probe) < 10:
-        return False
-    for item in history:
-        if item.get("role") == "assistant" and probe in _normalize_for_match(item.get("content", "")):
-            return True
-    return False
 
 
 def truncate_for_history(text, limit=HISTORY_ITEM_MAX_CHARS):
@@ -565,12 +590,12 @@ def handle_mention(message, raw_msg=None):
     user_segments = extract_message_segments(message, raw_msg, strip_bot_mention=True)
     reply_segments = []
     reply_author = ""
+    skip_reply_in_history = False
 
     if is_real_reply(message):
         orig = message.reply_to_message
         raw_reply = raw_msg.get("reply_to_message") if isinstance(raw_msg, dict) else None
         reply_segments = extract_message_segments(orig, raw_reply)
-        reply_plain = segments_to_plain_text(reply_segments)
         reply_author = get_user_label(orig.from_user)
 
         orig_username = (getattr(orig.from_user, "username", None) or "").lower()
@@ -578,21 +603,21 @@ def handle_mention(message, raw_msg=None):
             orig.from_user and orig.from_user.is_bot and orig_username == BOT_USERNAME_LOWER.lstrip("@")
         )
 
-        # Если ответили на сообщение самого бота и оно ЕЩЁ ЕСТЬ в Redis — не дублируем его
-        if is_reply_to_self and reply_plain and is_in_assistant_history(reply_plain, history):
-            reply_segments = []
-        else:
-            has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
-            if not reply_segments and not has_quote:
-                reply_segments = [{
-                    "type": "text",
-                    "text": (
-                        "[Пользователь ответил на сообщение, содержимое которого Telegram Bot API "
-                        "не передал боту (например, стикер, голосовое, кружок или неподдерживаемое вложение). "
-                        "Скажи пользователю прямо, что не видишь содержимое этого сообщения, "
-                        "и попроси переслать текст или картинку.]"
-                    )
-                }]
+        # Своё сообщение всегда отдаём модели для анализа, но НЕ дублируем его в Redis
+        if is_reply_to_self:
+            skip_reply_in_history = True
+
+        has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
+        if not reply_segments and not has_quote:
+            reply_segments = [{
+                "type": "text",
+                "text": (
+                    "[Пользователь ответил на сообщение, содержимое которого Telegram Bot API "
+                    "не передал боту (например, стикер, голосовое, кружок или неподдерживаемое вложение). "
+                    "Скажи пользователю прямо, что не видишь содержимое этого сообщения, "
+                    "и попроси переслать текст или картинку.]"
+                )
+            }]
 
     if not user_segments and not reply_segments:
         bot.reply_to(message, "Привет! Задай вопрос, скинь фото или тегни меня в ответе на сообщение 💡")
@@ -611,9 +636,11 @@ def handle_mention(message, raw_msg=None):
     if reply_segments:
         prompt_segments.append({
             "type": "text",
-            "text": f"\n[Контекст из сообщения от {reply_author}, на которое ответили]:"
+            "text": f"\n[Контекст из сообщения от {reply_author}, на которое ответили]:",
+            "skip_history": skip_reply_in_history
         })
-        prompt_segments.extend(reply_segments)
+        for seg in reply_segments:
+            prompt_segments.append({**seg, "skip_history": skip_reply_in_history})
 
     if user_segments:
         has_user_text = any(s["type"] == "text" for s in user_segments)
@@ -717,5 +744,6 @@ def webhook():
 
     except Exception as e:
         print(f"Ошибка вебхука: {e}")
+        traceback.print_exc()
 
     return "OK", 200
