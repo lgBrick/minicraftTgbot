@@ -4,7 +4,9 @@ import json
 import html
 import base64
 import random
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+
 import telebot
 from openai import OpenAI
 from flask import Flask, request
@@ -23,10 +25,12 @@ BOT_USERNAME_LOWER = BOT_USERNAME.lower()
 MODEL_NAME = "deepseek-flash"
 
 # Пакетная очистка истории для сохранения автокэша DeepSeek (Prefix Caching)
-HISTORY_MAX = 32   # Порог, при котором режем историю (16 пар)
-HISTORY_KEEP = 16  # Сколько оставляем после среза (8 пар)
+HISTORY_MAX = 32               # Порог, при котором режем историю (16 пар)
+HISTORY_KEEP = 16              # Сколько оставляем после среза (8 пар)
 HISTORY_ITEM_MAX_CHARS = 1500  # Обрезка «простыней» перед записью в Redis
 MAX_OUTPUT_TOKENS = 1500
+MAX_PHOTOS = 30                # Лимит фото за один запрос (для длинных гайдов со скриншотами)
+PHOTO_DOWNLOAD_WORKERS = 8     # Потоки для параллельной загрузки фото из Telegram
 
 bot = telebot.TeleBot(TG_TOKEN, threaded=False)
 
@@ -79,45 +83,204 @@ THINKING_PHRASES = [
 ]
 
 
-# === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
+# === ПАРСИНГ СООБЩЕНИЙ И ВСТРОЕННЫХ СТАТЕЙ (RICH MESSAGE) ===
 
-def extract_full_text(message):
-    """Извлекает весь доступный текст из сообщения, цитаты, превью или вложения"""
-    if not message:
-        return ""
-    parts = []
-    main_text = (message.text or message.caption or "").strip()
+def _get_raw_dict(message, raw_msg=None):
+    """Возвращает сырой словарь сообщения (приоритет у оригинального JSON из вебхука)"""
+    if isinstance(raw_msg, dict):
+        return raw_msg
+    if message and hasattr(message, "to_dict"):
+        try:
+            return message.to_dict()
+        except Exception:
+            pass
+    return {}
+
+
+def _pick_medium_file_id(photo_sizes):
+    """Выбирает file_id среднего/оптимального разрешения (~800px) из массива PhotoSize"""
+    if not isinstance(photo_sizes, list) or not photo_sizes:
+        return None
+    target = photo_sizes[-2] if len(photo_sizes) >= 2 else photo_sizes[-1]
+    if isinstance(target, dict):
+        return target.get("file_id")
+    return getattr(target, "file_id", None)
+
+
+def _extract_rich_block_segments(blocks):
+    """
+    Рекурсивно разбирает блоки Telegram RichMessage в упорядоченный список сегментов:
+    {"type": "text", "text": "..."} и {"type": "photo", "file_id": "...", "caption": "..."}.
+    Сохраняет точное положение каждой картинки относительно текста.
+    """
+    segments = []
+    if not isinstance(blocks, list):
+        return segments
+
+    def add_text(value):
+        cleaned = (value or "").strip()
+        if cleaned:
+            segments.append({"type": "text", "text": cleaned})
+
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+
+        b_type = block.get("type", "")
+        text = (block.get("text") or "").strip()
+        caption = (block.get("caption") or "").strip()
+
+        if b_type == "photo":
+            fid = _pick_medium_file_id(block.get("photo"))
+            if fid:
+                segments.append({"type": "photo", "file_id": fid, "caption": caption})
+            elif caption:
+                add_text(caption)
+        elif b_type == "heading":
+            if text:
+                add_text(f"**{text}**")
+        elif b_type == "code":
+            if text:
+                add_text(f"```\n{text}\n```")
+        elif b_type == "list":
+            for item in block.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                label = item.get("label") or "•"
+                item_segs = _extract_rich_block_segments(item.get("blocks", []))
+                if not item_segs:
+                    item_text = (item.get("text") or "").strip()
+                    if item_text:
+                        add_text(f"{label} {item_text}")
+                else:
+                    labeled = False
+                    for seg in item_segs:
+                        if seg["type"] == "text" and not labeled:
+                            segments.append({"type": "text", "text": f"{label} {seg['text']}"})
+                            labeled = True
+                        else:
+                            segments.append(seg)
+        elif b_type == "table":
+            rows_lines = []
+            for row in block.get("rows", []):
+                cells = row.get("cells", []) if isinstance(row, dict) else row
+                if not isinstance(cells, list):
+                    continue
+                row_texts = []
+                for cell in cells:
+                    if isinstance(cell, dict):
+                        cell_segs = _extract_rich_block_segments(cell.get("blocks", []))
+                        c_text = " ".join(
+                            s["text"] if s["type"] == "text" else (s.get("caption") or "[Фото]")
+                            for s in cell_segs
+                        )
+                    else:
+                        c_text = str(cell)
+                    row_texts.append(c_text.replace("\n", " ").strip())
+                if any(row_texts):
+                    rows_lines.append(" | ".join(row_texts))
+            if rows_lines:
+                add_text("\n".join(rows_lines))
+        elif b_type == "details":
+            summary = (block.get("summary") or "").strip()
+            if summary:
+                add_text(summary)
+            segments.extend(_extract_rich_block_segments(block.get("blocks", [])))
+        else:
+            if text or caption:
+                add_text(text or caption)
+            if "blocks" in block:
+                segments.extend(_extract_rich_block_segments(block["blocks"]))
+
+    return segments
+
+
+def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
+    """
+    Извлекает упорядоченные текстовые и фото-сегменты из обычного сообщения,
+    встроенной статьи (rich_message), цитаты, превью и вложений.
+    """
+    if not message and not raw_msg:
+        return []
+
+    raw_dict = _get_raw_dict(message, raw_msg)
+    segments = []
+
+    main_text = ((getattr(message, "text", None) or getattr(message, "caption", None) or "") if message else "").strip()
+    if not main_text:
+        main_text = (raw_dict.get("text") or raw_dict.get("caption") or "").strip()
     if main_text:
-        parts.append(main_text)
+        segments.append({"type": "text", "text": main_text})
 
-    quote = getattr(message, "quote", None)
-    if quote and getattr(quote, "text", None):
-        parts.append(f"[Выделенный фрагмент]: {quote.text.strip()}")
+    # Обычное фото сообщения
+    msg_photo_fid = _pick_medium_file_id(getattr(message, "photo", None)) if message else None
+    if not msg_photo_fid:
+        msg_photo_fid = _pick_medium_file_id(raw_dict.get("photo"))
+    if msg_photo_fid:
+        segments.append({"type": "photo", "file_id": msg_photo_fid, "caption": ""})
 
-    link_preview = getattr(message, "link_preview_options", None)
-    if link_preview and getattr(link_preview, "url", None) and link_preview.url not in main_text:
-        parts.append(f"[Ссылка]: {link_preview.url}")
+    # Встроенная статья Telegram (rich_message)
+    rich = raw_dict.get("rich_message")
+    if isinstance(rich, dict):
+        rich_segs = _extract_rich_block_segments(rich.get("blocks", []))
+        segments.extend(rich_segs)
+        if rich.get("is_partial"):
+            segments.append({
+                "type": "text",
+                "text": "[Статья слишком длинная — Telegram передал боту только начало]"
+            })
 
-    try:
-        raw_dict = message.to_dict() if hasattr(message, "to_dict") else {}
-        for key in ("article", "web_page", "story"):
-            block = raw_dict.get(key)
-            if isinstance(block, dict):
-                title = block.get("title") or ""
-                desc = block.get("description") or block.get("text") or ""
-                url = block.get("url") or ""
-                extra = " — ".join(x for x in [title, desc, url] if x)
-                if extra and extra not in main_text:
-                    parts.append(f"[Данные из вложения {key}]: {extra}")
-    except Exception:
-        pass
+    # Выделенная цитата
+    quote = getattr(message, "quote", None) if message else None
+    quote_text = (getattr(quote, "text", None) or (raw_dict.get("quote") or {}).get("text") or "").strip()
+    if quote_text:
+        segments.append({"type": "text", "text": f"[Выделенный фрагмент]: {quote_text}"})
 
+    # Превью ссылки
+    link_preview = getattr(message, "link_preview_options", None) if message else None
+    preview_url = getattr(link_preview, "url", None) or (raw_dict.get("link_preview_options") or {}).get("url")
+    if preview_url and preview_url not in main_text:
+        segments.append({"type": "text", "text": f"[Ссылка]: {preview_url}"})
+
+    # Прочие вложения
+    for key in ("article", "web_page", "story"):
+        block = raw_dict.get(key)
+        if isinstance(block, dict):
+            title = block.get("title") or ""
+            desc = block.get("description") or block.get("text") or ""
+            url = block.get("url") or ""
+            extra = " — ".join(x for x in (title, desc, url) if x)
+            if extra and extra not in main_text:
+                segments.append({"type": "text", "text": f"[Данные из вложения {key}]: {extra}"})
+
+    if strip_bot_mention:
+        cleaned_segments = []
+        for seg in segments:
+            if seg["type"] == "text":
+                cleaned = re.sub(re.escape(BOT_USERNAME), "", seg["text"], flags=re.IGNORECASE).strip()
+                if cleaned:
+                    cleaned_segments.append({"type": "text", "text": cleaned})
+            else:
+                caption = re.sub(re.escape(BOT_USERNAME), "", seg.get("caption") or "", flags=re.IGNORECASE).strip()
+                cleaned_segments.append({**seg, "caption": caption})
+        return cleaned_segments
+
+    return segments
+
+
+def segments_to_plain_text(segments):
+    """Собирает весь текст (включая подписи к фото) из сегментов для проверок и поиска упоминаний"""
+    parts = []
+    for seg in segments:
+        if seg["type"] == "text" and seg.get("text"):
+            parts.append(seg["text"])
+        elif seg["type"] == "photo" and seg.get("caption"):
+            parts.append(seg["caption"])
     return "\n".join(parts).strip()
 
 
-def get_clean_text(message):
-    raw = extract_full_text(message)
-    return re.sub(re.escape(BOT_USERNAME), "", raw, flags=re.IGNORECASE).strip()
+def extract_full_text(message, raw_msg=None):
+    return segments_to_plain_text(extract_message_segments(message, raw_msg))
 
 
 def get_user_label(user):
@@ -132,7 +295,7 @@ def get_user_label(user):
 
 
 def is_real_reply(message):
-    if message.reply_to_message is None:
+    if not message or message.reply_to_message is None:
         return False
     thread_id = getattr(message, "message_thread_id", None)
     if thread_id is not None and message.reply_to_message.message_id == thread_id:
@@ -140,25 +303,104 @@ def is_real_reply(message):
     return True
 
 
-def get_medium_photo_base64(message):
-    photos = None
-    if message.photo:
-        photos = message.photo
-    elif is_real_reply(message) and message.reply_to_message.photo:
-        photos = message.reply_to_message.photo
-
-    if not photos:
-        return None
-
-    target_photo = photos[-2] if len(photos) >= 2 else photos[-1]
+def _download_single_photo(file_id):
     try:
-        file_info = bot.get_file(target_photo.file_id)
+        file_info = bot.get_file(file_id)
         downloaded = bot.download_file(file_info.file_path)
-        return base64.b64encode(downloaded).decode("utf-8")
+        return file_id, base64.b64encode(downloaded).decode("utf-8")
     except Exception as e:
-        print(f"Ошибка загрузки фото: {e}")
-        return None
+        print(f"Ошибка загрузки фото {file_id}: {e}")
+        return file_id, None
 
+
+def download_photos_parallel(file_ids):
+    """Параллельно скачивает уникальные фото из Telegram и возвращает словарь {file_id: base64}"""
+    unique_ids = list(dict.fromkeys(fid for fid in file_ids if fid))
+    if not unique_ids:
+        return {}
+
+    workers = min(PHOTO_DOWNLOAD_WORKERS, len(unique_ids))
+    results = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for fid, b64 in executor.map(_download_single_photo, unique_ids):
+            if b64:
+                results[fid] = b64
+    return results
+
+
+def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
+    """
+    Превращает упорядоченные сегменты в:
+    1) content для DeepSeek API (чередование текста с маркерами [Фото #N] и самих изображений);
+    2) text_for_history — текстовую версию с маркерами [Фото #N] для сохранения в Redis.
+    """
+    # Собираем первые max_photos фото для параллельной загрузки
+    photo_ids_to_fetch = []
+    photo_seen = 0
+    for seg in segments:
+        if seg["type"] == "photo":
+            photo_seen += 1
+            if photo_seen <= max_photos:
+                photo_ids_to_fetch.append(seg["file_id"])
+
+    downloaded_map = download_photos_parallel(photo_ids_to_fetch)
+
+    content_blocks = []
+    text_buffer = []
+    history_lines = []
+    photo_index = 0
+    attached_photos = 0
+
+    def flush_text_buffer():
+        if text_buffer:
+            chunk = "\n".join(text_buffer).strip()
+            if chunk:
+                content_blocks.append({"type": "text", "text": chunk})
+            text_buffer.clear()
+
+    for seg in segments:
+        if seg["type"] == "text":
+            text_buffer.append(seg["text"])
+            history_lines.append(seg["text"])
+        elif seg["type"] == "photo":
+            photo_index += 1
+            caption = (seg.get("caption") or "").strip()
+            label_base = f"Фото #{photo_index}: {caption}" if caption else f"Фото #{photo_index}"
+
+            if photo_index > max_photos:
+                marker = f"[{label_base} — не загружено из-за лимита {max_photos} фото]"
+                text_buffer.append(marker)
+                history_lines.append(marker)
+                continue
+
+            b64 = downloaded_map.get(seg["file_id"])
+            if not b64:
+                marker = f"[{label_base} — не удалось загрузить]"
+                text_buffer.append(marker)
+                history_lines.append(marker)
+                continue
+
+            marker = f"[{label_base}]"
+            text_buffer.append(marker)
+            history_lines.append(marker)
+            flush_text_buffer()
+
+            content_blocks.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"}
+            })
+            attached_photos += 1
+
+    flush_text_buffer()
+    text_for_history = "\n".join(history_lines).strip()
+
+    if attached_photos == 0:
+        return text_for_history, text_for_history
+
+    return content_blocks, text_for_history
+
+
+# === ИСТОРИЯ В REDIS И ФОРМАТИРОВАНИЕ ===
 
 def load_chat_history(chat_id):
     try:
@@ -171,7 +413,7 @@ def load_chat_history(chat_id):
 
 def _normalize_for_match(text):
     """Убирает разметку и пробелы для надёжного сравнения текста из Telegram и Redis"""
-    cleaned = re.sub(r'\[/?QUOTE\]|[*`#_\s]+', '', text or '')
+    cleaned = re.sub(r'\[(?:/)?QUOTE\]|[*`#_\s]+', '', text or '')
     return cleaned.lower()
 
 
@@ -271,13 +513,10 @@ def edit_safe(chat_id, message_id, text):
             bot.send_message(chat_id=chat_id, text=extra_chunk[:4096])
 
 
-# === ОБРАБОТЧИКИ TELEGRAM ===
+# === ОБРАБОТЧИКИ КОМАНД И УПОМИНАНИЙ ===
 
-@bot.message_handler(
-    func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_CLEAR_CMD
-)
 def handle_clear_db(message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
     try:
@@ -300,11 +539,8 @@ def handle_clear_db(message):
         bot.reply_to(message, f"❌ Ошибка при очистке Redis: {str(e)[:100]}")
 
 
-@bot.message_handler(
-    func=lambda m: m.chat.type == "private" and (m.text or "").strip() == SECRET_STATS_CMD
-)
 def handle_db_stats(message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
     try:
@@ -324,19 +560,17 @@ def handle_db_stats(message):
         bot.reply_to(message, f"❌ Ошибка чтения Redis: {str(e)[:100]}")
 
 
-@bot.message_handler(
-    content_types=["text", "photo"],
-    func=lambda m: BOT_USERNAME_LOWER in (m.text or m.caption or "").lower()
-)
-def handle_mention(message):
+def handle_mention(message, raw_msg=None):
     history = load_chat_history(message.chat.id)
-    user_question = get_clean_text(message)
-    reply_text = ""
+    user_segments = extract_message_segments(message, raw_msg, strip_bot_mention=True)
+    reply_segments = []
     reply_author = ""
 
     if is_real_reply(message):
         orig = message.reply_to_message
-        reply_text = extract_full_text(orig)
+        raw_reply = raw_msg.get("reply_to_message") if isinstance(raw_msg, dict) else None
+        reply_segments = extract_message_segments(orig, raw_reply)
+        reply_plain = segments_to_plain_text(reply_segments)
         reply_author = get_user_label(orig.from_user)
 
         orig_username = (getattr(orig.from_user, "username", None) or "").lower()
@@ -345,21 +579,22 @@ def handle_mention(message):
         )
 
         # Если ответили на сообщение самого бота и оно ЕЩЁ ЕСТЬ в Redis — не дублируем его
-        if is_reply_to_self and reply_text and is_in_assistant_history(reply_text, history):
-            reply_text = ""
+        if is_reply_to_self and reply_plain and is_in_assistant_history(reply_plain, history):
+            reply_segments = []
         else:
             has_quote = bool(getattr(message, "quote", None) and getattr(message.quote, "text", None))
-            if not reply_text and not orig.photo and not has_quote:
-                reply_text = (
-                    "[Пользователь ответил на сообщение или встроенную статью Telegram, "
-                    "но Telegram Bot API не передал её содержимое боту. "
-                    "Скажи пользователю прямо, что Telegram не отдаёт ботам текст из встроенного редактора статей, "
-                    "и попроси скопировать текст обычным сообщением или выделить нужный кусок цитатой.]"
-                )
+            if not reply_segments and not has_quote:
+                reply_segments = [{
+                    "type": "text",
+                    "text": (
+                        "[Пользователь ответил на сообщение, содержимое которого Telegram Bot API "
+                        "не передал боту (например, стикер, голосовое, кружок или неподдерживаемое вложение). "
+                        "Скажи пользователю прямо, что не видишь содержимое этого сообщения, "
+                        "и попроси переслать текст или картинку.]"
+                    )
+                }]
 
-    photo_b64 = get_medium_photo_base64(message)
-
-    if not user_question and not photo_b64 and not reply_text:
+    if not user_segments and not reply_segments:
         bot.reply_to(message, "Привет! Задай вопрос, скинь фото или тегни меня в ответе на сообщение 💡")
         return
 
@@ -371,30 +606,28 @@ def handle_mention(message):
     msk_now = f"{days_ru[msk_dt.weekday()]}, {msk_dt.strftime('%d.%m.%Y %H:%M МСК')}"
 
     sender_name = get_user_label(message.from_user)
-    prompt_parts = [f"[Время: {msk_now}]"]
-    if reply_text:
-        prompt_parts.append(f"[Контекст из сообщения от {reply_author}, на которое ответили]:\n{reply_text}")
-    if user_question:
-        prompt_parts.append(f"[Автор: {sender_name}]: {user_question}")
-    elif photo_b64:
-        prompt_parts.append(f"[Автор: {sender_name}] скинул фото. Посмотри, что на нём, и прокомментируй.")
+    prompt_segments = [{"type": "text", "text": f"[Время: {msk_now}]"}]
 
-    text_for_model = "\n\n".join(prompt_parts)
-    text_for_history = f"[Прикреплено фото] {text_for_model}" if photo_b64 else text_for_model
+    if reply_segments:
+        prompt_segments.append({
+            "type": "text",
+            "text": f"\n[Контекст из сообщения от {reply_author}, на которое ответили]:"
+        })
+        prompt_segments.extend(reply_segments)
 
-    if photo_b64:
-        current_user_msg = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": text_for_model},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{photo_b64}", "detail": "auto"}
-                }
-            ]
-        }
-    else:
-        current_user_msg = {"role": "user", "content": text_for_model}
+    if user_segments:
+        has_user_text = any(s["type"] == "text" for s in user_segments)
+        if has_user_text:
+            prompt_segments.append({"type": "text", "text": f"\n[Автор: {sender_name}]:"})
+        else:
+            prompt_segments.append({
+                "type": "text",
+                "text": f"\n[Автор: {sender_name}] скинул фото. Посмотри, что на нём, и прокомментируй."
+            })
+        prompt_segments.extend(user_segments)
+
+    content_for_model, text_for_history = build_multimodal_payload(prompt_segments, max_photos=MAX_PHOTOS)
+    current_user_msg = {"role": "user", "content": content_for_model}
 
     # SYSTEM_PROMPT статичный + история с пакетной очисткой -> стабильный Cache Hit
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
@@ -454,26 +687,33 @@ def webhook():
 
     try:
         json_string = request.get_data().decode("utf-8")
-        update = telebot.types.Update.de_json(json_string)
+        raw_update = json.loads(json_string)
+        update = telebot.types.Update.de_json(raw_update)
         message = update.message
+        raw_msg = raw_update.get("message")
 
-        if not message:
+        if not message or not isinstance(raw_msg, dict):
             return "OK", 200
 
-        text = message.text or message.caption or ""
-        is_secret_cmd = (
-            message.chat.type == "private"
-            and text.strip() in (SECRET_CLEAR_CMD, SECRET_STATS_CMD)
-        )
+        full_text = extract_full_text(message, raw_msg)
+        cmd = full_text.strip()
 
-        if BOT_USERNAME_LOWER not in text.lower() and not is_secret_cmd:
+        if message.chat.type == "private":
+            if cmd == SECRET_CLEAR_CMD:
+                handle_clear_db(message)
+                return "OK", 200
+            if cmd == SECRET_STATS_CMD:
+                handle_db_stats(message)
+                return "OK", 200
+
+        if BOT_USERNAME_LOWER not in full_text.lower():
             return "OK", 200
 
         dedup_key = f"dedup:{message.chat.id}:{message.message_id}"
         if not redis.set(dedup_key, "1", nx=True, ex=60):
             return "OK", 200
 
-        bot.process_new_updates([update])
+        handle_mention(message, raw_msg)
 
     except Exception as e:
         print(f"Ошибка вебхука: {e}")
