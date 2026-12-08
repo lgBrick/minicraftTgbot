@@ -26,8 +26,8 @@ BOT_USERNAME_LOWER = BOT_USERNAME.lower()
 MODEL_NAME = "deepseek-flash"
 
 # Пакетная очистка истории для сохранения автокэша DeepSeek (Prefix Caching)
-HISTORY_MAX = 32               # Порог, при котором режем историю (16 пар)
-HISTORY_KEEP = 16              # Сколько оставляем после среза (8 пар)
+HISTORY_MAX = 48               # Порог, при котором режем историю (24 пар)
+HISTORY_KEEP = 24              # Сколько оставляем после среза (12 пар)
 HISTORY_ITEM_MAX_CHARS = 1500  # Обрезка «простыней» перед записью в Redis
 MAX_OUTPUT_TOKENS = 1500
 MAX_PHOTOS = 30                # Лимит фото за один запрос (для длинных гайдов со скриншотами)
