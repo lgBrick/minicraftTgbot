@@ -1,7 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 
-from bot.config import MAX_PHOTOS, PHOTO_DOWNLOAD_WORKERS, bot
+from bot.config import MAX_PHOTOS, PHOTO_DOWNLOAD_WORKERS, PROMPT_MAX_CHARS, bot
 
 
 def _download_single_photo(file_id):
@@ -29,19 +29,21 @@ def download_photos_parallel(file_ids):
     return results
 
 
-def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
+def build_multimodal_payload(segments, max_photos=MAX_PHOTOS, max_text_chars=PROMPT_MAX_CHARS):
     """
     Превращает упорядоченные сегменты в:
     1) content для DeepSeek API (чередование текста с маркерами [Фото #N] и самих изображений);
     2) text_for_history — текстовую версию с маркерами [Фото #N] для сохранения в Redis.
     """
     photo_ids_to_fetch = []
-    photo_seen = 0
+    seen_fetch_ids = set()
     for seg in segments:
         if seg["type"] == "photo":
-            photo_seen += 1
-            if photo_seen <= max_photos:
-                photo_ids_to_fetch.append(seg["file_id"])
+            fid = seg.get("file_id")
+            if fid and fid not in seen_fetch_ids:
+                if len(photo_ids_to_fetch) < max_photos:
+                    photo_ids_to_fetch.append(fid)
+                    seen_fetch_ids.add(fid)
 
     downloaded_map = download_photos_parallel(photo_ids_to_fetch)
 
@@ -50,6 +52,8 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
     history_lines = []
     photo_index = 0
     attached_photos = 0
+    seen_photo_index = {}
+    remaining_chars = max_text_chars
 
     def flush_text_buffer():
         if text_buffer:
@@ -58,14 +62,37 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
                 content_blocks.append({"type": "text", "text": chunk})
             text_buffer.clear()
 
+    def append_model_text(value):
+        nonlocal remaining_chars
+        if not value:
+            return
+        if remaining_chars <= 0:
+            return
+        if len(value) <= remaining_chars:
+            text_buffer.append(value)
+            remaining_chars -= len(value)
+        else:
+            text_buffer.append(value[:remaining_chars].rstrip() + "… [обрезано]")
+            remaining_chars = 0
+
     for seg in segments:
         if seg["type"] == "text":
-            text_buffer.append(seg["text"])
+            append_model_text(seg["text"])
             if not seg.get("skip_history"):
                 history_lines.append(seg["text"])
         elif seg["type"] == "photo":
-            photo_index += 1
+            fid = seg.get("file_id")
             caption = (seg.get("caption") or "").strip()
+
+            if fid and fid in seen_photo_index:
+                orig_idx = seen_photo_index[fid]
+                marker = f"[Повтор Фото #{orig_idx}: {caption}]" if caption else f"[Повтор Фото #{orig_idx}]"
+                text_buffer.append(marker)
+                if not seg.get("skip_history"):
+                    history_lines.append(marker)
+                continue
+
+            photo_index += 1
             label_base = f"Фото #{photo_index}: {caption}" if caption else f"Фото #{photo_index}"
 
             if photo_index > max_photos:
@@ -75,13 +102,16 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS):
                     history_lines.append(marker)
                 continue
 
-            b64 = downloaded_map.get(seg["file_id"])
+            b64 = downloaded_map.get(fid)
             if not b64:
                 marker = f"[{label_base} — не удалось загрузить]"
                 text_buffer.append(marker)
                 if not seg.get("skip_history"):
                     history_lines.append(marker)
                 continue
+
+            if fid:
+                seen_photo_index[fid] = photo_index
 
             marker = f"[{label_base}]"
             text_buffer.append(marker)

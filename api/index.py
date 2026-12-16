@@ -20,7 +20,7 @@ from bot.config import (  # noqa: E402
     redis,
 )
 from bot.mention import handle_mention  # noqa: E402
-from bot.parser import extract_full_text  # noqa: E402
+from bot.parser import extract_trigger_text  # noqa: E402
 from bot.polls import handle_opros_command, handle_poll_answer  # noqa: E402
 from bot.storage import handle_clear_db, handle_db_stats  # noqa: E402
 
@@ -55,7 +55,7 @@ def webhook():
         if not message or not isinstance(raw_msg, dict):
             return "OK", 200
 
-        full_text = extract_full_text(message, raw_msg)
+        full_text = extract_trigger_text(message, raw_msg)
         cmd = full_text.strip()
 
         if message.chat.type == "private":

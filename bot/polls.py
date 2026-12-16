@@ -2,20 +2,19 @@ import html
 import json
 import re
 
-from bot.config import POLL_TTL_SECONDS, bot, redis
+from bot.config import POLL_TTL_SECONDS, POLL_VOTERS_MAX_NAMES, bot, redis
 from bot.formatting import safe_text
 
 
 def _format_raw_user_label(user_dict):
     if not isinstance(user_dict, dict):
         return "Неизвестный"
-    name = (user_dict.get("first_name") or "").strip()
-    last_name = (user_dict.get("last_name") or "").strip()
-    if last_name:
-        name = f"{name} {last_name}".strip()
+    first = (user_dict.get("first_name") or "").strip()
     username = (user_dict.get("username") or "").strip()
     if username:
-        return f"{name} (@{username})" if name else f"@{username}"
+        return f"{first} (@{username})" if first else f"@{username}"
+    last_name = (user_dict.get("last_name") or "").strip()
+    name = f"{first} {last_name}".strip()
     return name or "Чувак"
 
 
@@ -165,8 +164,8 @@ def format_poll_segment(poll_dict):
     correct_option_id = poll_dict.get("correct_option_id")
     explanation = safe_text(poll_dict.get("explanation"))
 
-    type_label = "Викторина (quiz)" if poll_type == "quiz" else "Обычный опрос"
-    anon_label = "Анонимный" if is_anonymous else "Открытый (неанонимный)"
+    type_label = "Викторина" if poll_type == "quiz" else "Обычный"
+    anon_label = "Анонимный" if is_anonymous else "Открытый"
     status_label = "Закрыт" if is_closed else "Активен"
     multi_label = "да" if allows_multiple else "нет"
 
@@ -174,10 +173,9 @@ def format_poll_segment(poll_dict):
     has_any_tracked_voters = any(votes_by_option.values())
 
     lines = [
-        f"[Опрос в Telegram | Тип: {type_label} | {anon_label} | Статус: {status_label} | Мультивыбор: {multi_label}]",
+        f"[Опрос | {type_label} | {anon_label} | {status_label} | Мульти: {multi_label}]",
         f"Вопрос: {question}",
-        f"Всего проголосовало участников: {total_voters}",
-        "Варианты:"
+        f"Проголосовало: {total_voters}",
     ]
 
     for idx, opt in enumerate(options):
@@ -189,24 +187,27 @@ def format_poll_segment(poll_dict):
             opt_count = int(getattr(opt, "voter_count", 0) or 0)
 
         pct = round((opt_count / total_voters) * 100) if total_voters > 0 else 0
-        line = f"{idx + 1}. {opt_text} — {opt_count} гол. ({pct}%)"
+        line = f"{idx + 1}. {opt_text} — {opt_count} ({pct}%)"
         if poll_type == "quiz" and correct_option_id is not None and idx == correct_option_id:
-            line += " [✓ Правильный ответ]"
+            line += " [✓]"
 
         voters = votes_by_option.get(idx) or []
         if voters:
-            line += f" | Голосовали: {', '.join(voters)}"
+            shown = voters[:POLL_VOTERS_MAX_NAMES]
+            extra_cnt = len(voters) - len(shown)
+            voters_str = ", ".join(shown)
+            if extra_cnt > 0:
+                voters_str += f" и ещё {extra_cnt}"
+            line += f" | Голосовали: {voters_str}"
         lines.append(line)
 
     if explanation:
-        lines.append(f"Пояснение к правильному ответу: {explanation}")
+        lines.append(f"Пояснение: {explanation}")
 
     if is_anonymous:
-        lines.append("[Примечание: опрос анонимный, имена проголосовавших скрыты]")
+        lines.append("[Опрос анонимный, имена скрыты]")
     elif total_voters > 0 and not has_any_tracked_voters:
-        lines.append(
-            "[Примечание: имена проголосовавших недоступны — Telegram передаёт ники боту только для открытых опросов, созданных самим ботом]"
-        )
+        lines.append("[Имена проголосовавших недоступны]")
 
     return "\n".join(lines)
 

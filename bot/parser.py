@@ -1,6 +1,6 @@
 import re
 
-from bot.config import BOT_USERNAME
+from bot.config import ATTACHMENT_DESC_MAX_CHARS, BOT_USERNAME
 from bot.formatting import safe_text
 from bot.polls import extract_poll_dict, format_poll_segment
 
@@ -171,23 +171,40 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
         segments.append({"type": "text", "text": f"[Выделенный фрагмент]: {quote_text}"})
 
     # Превью ссылки
+    seen_urls = set()
     link_preview = getattr(message, "link_preview_options", None) if message else None
     preview_url = safe_text(
         getattr(link_preview, "url", None) or (raw_dict.get("link_preview_options") or {}).get("url")
     )
-    if preview_url and preview_url not in main_text:
-        segments.append({"type": "text", "text": f"[Ссылка]: {preview_url}"})
+    if preview_url:
+        seen_urls.add(preview_url)
+        if preview_url not in main_text:
+            segments.append({"type": "text", "text": f"[Ссылка]: {preview_url}"})
 
-    # Прочие вложения
+    # Прочие вложения (без дублирования ссылок и длинных описаний)
+    seen_attachments = set()
     for key in ("article", "web_page", "story"):
         block = raw_dict.get(key)
         if isinstance(block, dict):
             title = safe_text(block.get("title"))
             desc = safe_text(block.get("description") or block.get("text"))
+            if len(desc) > ATTACHMENT_DESC_MAX_CHARS:
+                desc = desc[:ATTACHMENT_DESC_MAX_CHARS].rstrip() + "…"
             url = safe_text(block.get("url"))
-            extra = " — ".join(x for x in (title, desc, url) if x)
+
+            include_url = url if (url and url not in main_text and url not in seen_urls) else ""
+            if url:
+                seen_urls.add(url)
+
+            content_sig = (title, desc)
+            if content_sig in seen_attachments:
+                title, desc = "", ""
+            elif title or desc:
+                seen_attachments.add(content_sig)
+
+            extra = " — ".join(x for x in (title, desc, include_url) if x)
             if extra and extra not in main_text:
-                segments.append({"type": "text", "text": f"[Данные из вложения {key}]: {extra}"})
+                segments.append({"type": "text", "text": f"[Вложение {key}]: {extra}"})
 
     # Опрос Telegram (poll)
     poll_dict = extract_poll_dict(message, raw_dict)
@@ -224,6 +241,42 @@ def segments_to_plain_text(segments):
     return "\n".join(parts).strip()
 
 
+def extract_trigger_text(message, raw_msg=None):
+    """
+    Быстро извлекает только собственный текст сообщения (text/caption, quote, rich_message)
+    для проверки команд и @упоминания — без чтения превью, опросов и лишних запросов в Redis.
+    """
+    if not message and not raw_msg:
+        return ""
+
+    raw_dict = _get_raw_dict(message, raw_msg)
+    parts = []
+
+    main_text = safe_text(
+        (getattr(message, "text", None) or getattr(message, "caption", None)) if message else None
+    )
+    if not main_text:
+        main_text = safe_text(raw_dict.get("text") or raw_dict.get("caption"))
+    if main_text:
+        parts.append(main_text)
+
+    quote = getattr(message, "quote", None) if message else None
+    quote_text = safe_text(getattr(quote, "text", None) or (raw_dict.get("quote") or {}).get("text"))
+    if quote_text:
+        parts.append(quote_text)
+
+    rich = raw_dict.get("rich_message")
+    if isinstance(rich, dict):
+        try:
+            rich_text = segments_to_plain_text(_extract_rich_block_segments(rich.get("blocks", [])))
+            if rich_text:
+                parts.append(rich_text)
+        except Exception:
+            pass
+
+    return "\n".join(parts).strip()
+
+
 def extract_full_text(message, raw_msg=None):
     return segments_to_plain_text(extract_message_segments(message, raw_msg))
 
@@ -231,11 +284,10 @@ def extract_full_text(message, raw_msg=None):
 def get_user_label(user):
     if not user:
         return "Неизвестный"
-    name = user.first_name or ""
-    if user.last_name:
-        name = f"{name} {user.last_name}".strip()
+    first = (user.first_name or "").strip()
     if user.username:
-        return f"{name} (@{user.username})" if name else f"@{user.username}"
+        return f"{first} (@{user.username})" if first else f"@{user.username}"
+    name = f"{first} {user.last_name or ''}".strip()
     return name or "Чувак"
 
 

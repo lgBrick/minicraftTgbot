@@ -1,5 +1,6 @@
 import json
 import random
+import re
 from datetime import datetime, timedelta, timezone
 
 from bot.config import (
@@ -8,6 +9,7 @@ from bot.config import (
     MAX_OUTPUT_TOKENS,
     MAX_PHOTOS,
     MODEL_NAME,
+    PROMPT_MAX_CHARS,
     SYSTEM_PROMPT,
     THINKING_PHRASES,
     bot,
@@ -15,9 +17,39 @@ from bot.config import (
 )
 from bot.formatting import edit_safe
 from bot.media import build_multimodal_payload
-from bot.parser import extract_message_segments, get_user_label, is_real_reply
+from bot.parser import extract_message_segments, get_user_label, is_real_reply, segments_to_plain_text
 from bot.polls import extract_create_poll_from_reply, send_poll_and_save
 from bot.storage import load_chat_history, save_to_history
+
+
+def _normalize_for_compare(text):
+    """Убирает разметку бота, чтобы сравнить текст из истории Redis с plain-текстом из Telegram"""
+    if not text:
+        return ""
+    cleaned = re.sub(r'\[/?QUOTE\]|\*\*|`', '', text)
+    return " ".join(cleaned.split())
+
+
+def _cap_segments_text(segments, max_chars):
+    """Ограничивает суммарный текст в сегментах (не трогая фото-сегменты)"""
+    if max_chars <= 0:
+        return [seg for seg in segments if seg.get("type") != "text"]
+    remaining = max_chars
+    capped = []
+    for seg in segments:
+        if seg.get("type") != "text":
+            capped.append(seg)
+            continue
+        if remaining <= 0:
+            continue
+        text = seg.get("text") or ""
+        if len(text) <= remaining:
+            capped.append(seg)
+            remaining -= len(text)
+        else:
+            capped.append({**seg, "text": text[:remaining].rstrip() + "… [обрезано]"})
+            remaining = 0
+    return capped
 
 
 def handle_mention(message, raw_msg=None):
@@ -26,6 +58,8 @@ def handle_mention(message, raw_msg=None):
     reply_segments = []
     reply_author = ""
     skip_reply_in_history = False
+    is_reply_to_self = False
+    reply_has_poll = False
 
     if is_real_reply(message):
         orig = message.reply_to_message
@@ -63,32 +97,60 @@ def handle_mention(message, raw_msg=None):
     sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
 
     # Актуальная дата и время по МСК в самом сообщении пользователя (кэш SYSTEM_PROMPT не сбрасывается)
-    days_ru = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+    days_ru = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     msk_dt = datetime.now(timezone(timedelta(hours=3)))
-    msk_now = f"{days_ru[msk_dt.weekday()]}, {msk_dt.strftime('%d.%m.%Y %H:%M МСК')}"
+    msk_now = f"{msk_dt.strftime('%d.%m.%Y %H:%M')} {days_ru[msk_dt.weekday()]}"
 
     sender_name = get_user_label(message.from_user)
-    prompt_segments = [{"type": "text", "text": f"[Время: {msk_now}]"}]
+    prompt_segments = []
 
     if reply_segments:
-        prompt_segments.append({
-            "type": "text",
-            "text": f"\n[Контекст из сообщения от {reply_author}, на которое ответили]:",
-            "skip_history": skip_reply_in_history
-        })
-        for seg in reply_segments:
-            prompt_segments.append({**seg, "skip_history": skip_reply_in_history})
+        orig_plain = segments_to_plain_text(reply_segments).strip()
+        last_assistant = (
+            history[-1].get("content")
+            if (history and history[-1].get("role") == "assistant")
+            else ""
+        )
+        is_exact_prev_assistant = bool(
+            is_reply_to_self
+            and not reply_has_poll
+            and user_segments
+            and orig_plain
+            and last_assistant
+            and _normalize_for_compare(last_assistant) == _normalize_for_compare(orig_plain)
+        )
+        if is_exact_prev_assistant:
+            prompt_segments.append({
+                "type": "text",
+                "text": "[В ответ на твоё прошлое сообщение выше]",
+                "skip_history": True
+            })
+        else:
+            user_text_len = sum(len(s.get("text") or "") for s in user_segments if s["type"] == "text")
+            reply_budget = max(2000, PROMPT_MAX_CHARS - user_text_len - 500)
+            bounded_reply = _cap_segments_text(reply_segments, reply_budget)
+            prompt_segments.append({
+                "type": "text",
+                "text": f"[Реплай на {reply_author}]:",
+                "skip_history": skip_reply_in_history
+            })
+            for seg in bounded_reply:
+                prompt_segments.append({**seg, "skip_history": skip_reply_in_history})
 
     if user_segments:
         has_user_text = any(s["type"] == "text" for s in user_segments)
         if has_user_text:
-            prompt_segments.append({"type": "text", "text": f"\n[Автор: {sender_name}]:"})
+            prompt_segments.append({"type": "text", "text": f"[{msk_now} | {sender_name}]:"})
         else:
+            prompt_segments.append({"type": "text", "text": f"[{msk_now} | {sender_name}] скинул фото:"})
             prompt_segments.append({
                 "type": "text",
-                "text": f"\n[Автор: {sender_name}] скинул фото. Посмотри, что на нём, и прокомментируй."
+                "text": "Посмотри, что на нём, и прокомментируй.",
+                "skip_history": True
             })
         prompt_segments.extend(user_segments)
+    else:
+        prompt_segments.append({"type": "text", "text": f"[{msk_now} | {sender_name}]"})
 
     content_for_model, text_for_history = build_multimodal_payload(prompt_segments, max_photos=MAX_PHOTOS)
     current_user_msg = {"role": "user", "content": content_for_model}
@@ -154,7 +216,7 @@ def handle_mention(message, raw_msg=None):
         elif poll_parse_err:
             err_note = "\n\n⚠️ Не смог корректно собрать параметры опроса — попробуй уточнить варианты или используй /opros."
             final_text = (visible_text + err_note).strip()
-            save_to_history(message.chat.id, text_for_history, final_text)
+            save_to_history(message.chat.id, text_for_history, visible_text or "Не удалось создать опрос.")
             edit_safe(message.chat.id, sent_msg.message_id, final_text)
         else:
             save_to_history(message.chat.id, text_for_history, raw_reply_text)
