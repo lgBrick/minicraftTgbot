@@ -1,3 +1,4 @@
+import json
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -121,9 +122,19 @@ def handle_mention(message, raw_msg=None):
         if poll_spec:
             comment_text = visible_text or "Запилил опрос, погнали голосовать 👇"
             edit_safe(message.chat.id, sent_msg.message_id, comment_text)
+            compact_spec = {
+                "question": poll_spec["question"],
+                "options": poll_spec["options"],
+                "is_anonymous": poll_spec["is_anonymous"],
+                "allows_multiple_answers": poll_spec["allows_multiple_answers"],
+                "type": poll_spec["type"],
+            }
+            if poll_spec["type"] == "quiz" and poll_spec.get("correct_option_id") is not None:
+                compact_spec["correct_option_id"] = poll_spec["correct_option_id"]
+                if poll_spec.get("explanation"):
+                    compact_spec["explanation"] = poll_spec["explanation"]
             history_assistant_text = (
-                f"{comment_text}\n[Создан опрос: «{poll_spec['question']}» | "
-                f"Варианты: {', '.join(poll_spec['options'])}]"
+                f"{comment_text}\n[CREATE_POLL]{json.dumps(compact_spec, ensure_ascii=False)}[/CREATE_POLL]"
             )
             try:
                 send_poll_and_save(
