@@ -19,7 +19,7 @@ from bot.formatting import edit_safe
 from bot.media import build_multimodal_payload
 from bot.parser import extract_message_segments, get_user_label, is_real_reply, segments_to_plain_text
 from bot.polls import extract_create_poll_from_reply, send_poll_and_save
-from bot.storage import load_chat_history, save_to_history
+from bot.storage import load_chat_history, record_token_usage, save_chat_meta, save_to_history
 
 
 def _normalize_for_compare(text):
@@ -53,6 +53,7 @@ def _cap_segments_text(segments, max_chars):
 
 
 def handle_mention(message, raw_msg=None):
+    save_chat_meta(message.chat)
     history = load_chat_history(message.chat.id)
     user_segments = extract_message_segments(message, raw_msg, strip_bot_mention=True)
     reply_segments = []
@@ -166,7 +167,7 @@ def handle_mention(message, raw_msg=None):
             extra_body=DEEPSEEK_EXTRA_BODY
         )
 
-        # Логируем расход токенов и попадания в кэш в логах Vercel
+        # Логируем расход токенов в Vercel и сохраняем счётчики в Redis для Mini App
         usage = getattr(response, "usage", None)
         if usage:
             cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
@@ -176,6 +177,7 @@ def handle_mention(message, raw_msg=None):
                 f"prompt={usage.prompt_tokens} (hit={cache_hit}, miss={cache_miss}), "
                 f"completion={usage.completion_tokens}, total={usage.total_tokens}"
             )
+            record_token_usage(message.chat.id, usage)
 
         msg = response.choices[0].message
         raw_reply_text = (msg.content or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"

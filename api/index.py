@@ -5,14 +5,22 @@ import sys
 import traceback
 
 import telebot
-from flask import Flask, request
+from flask import Flask, jsonify, request, send_from_directory
 
 # Гарантируем доступность корневого пакета bot/ независимо от текущей рабочей директории
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from bot.admin import (  # noqa: E402
+    build_admin_overview,
+    delete_chats_data,
+    fetch_deepseek_balance,
+    handle_admin_command,
+    validate_telegram_init_data,
+)
 from bot.config import (  # noqa: E402
+    ADMIN_CMD,
     BOT_USERNAME_LOWER,
     SECRET_CLEAR_CMD,
     SECRET_STATS_CMD,
@@ -24,9 +32,80 @@ from bot.parser import extract_trigger_text  # noqa: E402
 from bot.polls import handle_opros_command, handle_poll_answer  # noqa: E402
 from bot.storage import handle_clear_db, handle_db_stats  # noqa: E402
 
-# === ВЕБХУК FLASK ДЛЯ VERCEL ===
+# === ВЕБХУК FLASK И ADMIN API ДЛЯ VERCEL ===
 
+MINIAPP_DIR = os.path.join(ROOT_DIR, "public", "miniapp")
 app = Flask(__name__)
+
+
+def _require_admin():
+    """Проверяет Telegram initData из заголовка и убеждается, что запрос от ADMIN_ID."""
+    init_data = request.headers.get("X-Telegram-Init-Data") or ""
+    ok, user, err = validate_telegram_init_data(init_data)
+    if not ok:
+        status = 403 if err == "Доступ разрешён только создателю бота" else 401
+        return None, (jsonify({"ok": False, "error": err}), status)
+    return user, None
+
+
+@app.route("/miniapp", methods=["GET"])
+@app.route("/miniapp/", methods=["GET"])
+def serve_miniapp():
+    return send_from_directory(MINIAPP_DIR, "index.html")
+
+
+@app.route("/api/admin/overview", methods=["GET"])
+def admin_overview():
+    user, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+    try:
+        data = build_admin_overview()
+        data["ok"] = True
+        data["admin"] = {
+            "id": user.get("id"),
+            "first_name": user.get("first_name", ""),
+            "username": user.get("username", ""),
+        }
+        return jsonify(data), 200
+    except Exception as e:
+        print(f"Ошибка /api/admin/overview: {e}")
+        traceback.print_exc()
+        return jsonify({"ok": False, "error": f"Ошибка загрузки данных: {str(e)[:160]}"}), 500
+
+
+@app.route("/api/admin/balance", methods=["GET"])
+def admin_balance():
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+    return jsonify(fetch_deepseek_balance()), 200
+
+
+@app.route("/api/admin/chats/delete", methods=["POST"])
+def admin_delete_chats():
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+
+    body = request.get_json(silent=True) or {}
+    mode = (body.get("mode") or "selected").strip().lower()
+    if mode not in ("selected", "all"):
+        return jsonify({"ok": False, "error": "Неверный режим удаления"}), 400
+
+    chat_ids = body.get("chat_ids")
+    if mode == "selected" and not isinstance(chat_ids, list):
+        return jsonify({"ok": False, "error": "Ожидается список chat_ids"}), 400
+
+    clear_usage = bool(body.get("clear_usage", False))
+    try:
+        result = delete_chats_data(mode=mode, chat_ids=chat_ids, clear_usage=clear_usage)
+        status = 200 if result.get("ok") else 400
+        return jsonify(result), status
+    except Exception as e:
+        print(f"Ошибка /api/admin/chats/delete: {e}")
+        traceback.print_exc()
+        return jsonify({"ok": False, "error": f"Ошибка удаления: {str(e)[:160]}"}), 500
 
 
 @app.route("/", methods=["POST"])
@@ -64,6 +143,9 @@ def webhook():
                 return "OK", 200
             if cmd == SECRET_STATS_CMD:
                 handle_db_stats(message)
+                return "OK", 200
+            if re.match(rf'^{re.escape(ADMIN_CMD)}(?:@{re.escape(BOT_USERNAME_LOWER.lstrip("@"))})?$', cmd, flags=re.IGNORECASE):
+                handle_admin_command(message, request_base_url=request.host_url)
                 return "OK", 200
 
         opros_match = re.match(r'^/opros(?:@([a-z0-9_]+))?(?:\s|$)', cmd, flags=re.IGNORECASE)

@@ -10,8 +10,13 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 SECRET_CLEAR_CMD = "/clear_all"
 SECRET_STATS_CMD = "/db_stats"
+ADMIN_CMD = "/admin"
 OPROS_CMD = "/opros"
 ADMIN_ID = 1165862896
+UPSTASH_FREE_LIMIT_BYTES = 250 * 1024 * 1024  # Лимит бесплатного Upstash Redis (250 МБ)
+CHAT_META_TTL_SECONDS = 60 * 60 * 24 * 90     # Срок хранения метаданных чатов (90 дней)
+USAGE_TTL_SECONDS = 60 * 60 * 24 * 90         # Срок хранения дневной и чат-статистики токенов (90 дней)
+CHAT_POLLS_TTL_SECONDS = 60 * 60 * 24 * 35    # Срок хранения индекса опросов чата (35 дней)
 
 BOT_USERNAME = "@minicraftTg_bot"
 BOT_USERNAME_LOWER = BOT_USERNAME.lower()

@@ -6,8 +6,20 @@
   },
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/api/(.*)",
       "destination": "/api/index.py"
+    },
+    {
+      "source": "/",
+      "destination": "/api/index.py"
+    },
+    {
+      "source": "/miniapp",
+      "destination": "/miniapp/index.html"
+    },
+    {
+      "source": "/miniapp/",
+      "destination": "/miniapp/index.html"
     }
   ]
 }

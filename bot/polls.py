@@ -2,8 +2,9 @@ import html
 import json
 import re
 
-from bot.config import POLL_TTL_SECONDS, POLL_VOTERS_MAX_NAMES, bot, redis
+from bot.config import CHAT_POLLS_TTL_SECONDS, POLL_TTL_SECONDS, POLL_VOTERS_MAX_NAMES, bot, redis
 from bot.formatting import safe_text
+from bot.storage import save_chat_meta
 
 
 def _format_raw_user_label(user_dict):
@@ -67,7 +68,13 @@ def save_poll_meta(poll_id, chat_id, spec):
             "allows_multiple_answers": spec["allows_multiple_answers"],
             "type": spec["type"]
         }
-        redis.set(f"poll_meta:{poll_id}", json.dumps(meta, ensure_ascii=False), ex=POLL_TTL_SECONDS)
+        pipe = redis.pipeline()
+        pipe.set(f"poll_meta:{poll_id}", json.dumps(meta, ensure_ascii=False), ex=POLL_TTL_SECONDS)
+        if chat_id is not None:
+            chat_polls_key = f"chat_polls:{chat_id}"
+            pipe.sadd(chat_polls_key, str(poll_id))
+            pipe.expire(chat_polls_key, CHAT_POLLS_TTL_SECONDS)
+        pipe.exec()
     except Exception as e:
         print(f"Ошибка сохранения poll_meta:{poll_id}: {e}")
 
@@ -401,6 +408,7 @@ def handle_opros_command(message, full_text):
         return
 
     try:
+        save_chat_meta(message.chat)
         send_poll_and_save(
             chat_id=message.chat.id,
             spec=spec,
