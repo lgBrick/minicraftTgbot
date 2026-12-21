@@ -37,14 +37,18 @@ USAGE_FIELDS = ("requests", "prompt", "hit", "miss", "completion", "total")
 HTML_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
 
 
+def _clean_env(val, default=""):
+    return (val if val is not None else default).strip().strip('"').strip("'")
+
+
 def _get_env_config():
     return {
-        "tg_token": (os.getenv("TELEGRAM_TOKEN") or "").strip(),
-        "deepseek_key": (os.getenv("DEEPSEEK_API_KEY") or "").strip(),
-        "redis_url": (os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL") or "").strip().rstrip("/"),
-        "redis_token": (os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN") or "").strip(),
-        "admin_id": int((os.getenv("ADMIN_ID") or "1165862896").strip()),
-        "allowed_origin": (os.getenv("ALLOWED_ORIGIN") or "*").strip(),
+        "tg_token": _clean_env(os.getenv("TELEGRAM_TOKEN")),
+        "deepseek_key": _clean_env(os.getenv("DEEPSEEK_API_KEY")),
+        "redis_url": _clean_env(os.getenv("UPSTASH_REDIS_REST_URL") or os.getenv("KV_REST_API_URL")).rstrip("/"),
+        "redis_token": _clean_env(os.getenv("UPSTASH_REDIS_REST_TOKEN") or os.getenv("KV_REST_API_TOKEN")),
+        "admin_id": int(_clean_env(os.getenv("ADMIN_ID"), "1165862896")),
+        "allowed_origin": _clean_env(os.getenv("ALLOWED_ORIGIN"), "*"),
     }
 
 
@@ -82,7 +86,7 @@ def _html_response(status_code, html_text):
 # === Upstash Redis REST client (stdlib) ===
 
 class UpstashRestClient:
-    def __init__(self, url, token, timeout=12):
+    def __init__(self, url, token, timeout=6):
         self.url = url.rstrip("/")
         self.token = token
         self.timeout = timeout
@@ -260,7 +264,7 @@ def fetch_deepseek_balance(deepseek_key):
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         return {
             "ok": True,
@@ -476,18 +480,21 @@ def build_admin_overview(redis, cfg):
             orphan_votes_count += v_count
             orphan_polls_bytes += p_bytes
 
-    hydrated = 0
-    for bucket in chats_map.values():
-        if hydrated >= 5:
-            break
-        if bucket["title"] == f"Чат {bucket['chat_id_str']}" and bucket["has_history"]:
-            meta = _try_hydrate_chat_meta(redis, cfg["tg_token"], bucket["chat_id_str"])
-            hydrated += 1
-            if meta:
-                bucket["title"] = meta["title"]
-                bucket["username"] = meta["username"]
-                bucket["type"] = meta["type"]
-                bucket["has_meta"] = True
+    # Ленивая гидратация через api.telegram.org выключена в YC по умолчанию,
+    # т.к. с российских IP api.telegram.org может таймаутить. Имена сохраняет сам бот в chat_meta:*.
+    if os.getenv("ENABLE_TG_HYDRATION") == "1":
+        hydrated = 0
+        for bucket in chats_map.values():
+            if hydrated >= 2:
+                break
+            if bucket["title"] == f"Чат {bucket['chat_id_str']}" and bucket["has_history"]:
+                meta = _try_hydrate_chat_meta(redis, cfg["tg_token"], bucket["chat_id_str"])
+                hydrated += 1
+                if meta:
+                    bucket["title"] = meta["title"]
+                    bucket["username"] = meta["username"]
+                    bucket["type"] = meta["type"]
+                    bucket["has_meta"] = True
 
     today_msk = datetime.now(MSK_TZ).date()
     last_14_days = [(today_msk - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
@@ -674,6 +681,14 @@ def _parse_event_body(event):
 
 
 def handler(event, context):
+    try:
+        return _handler_inner(event, context)
+    except Exception as e:
+        print(f"YC Function fatal error: {e}")
+        return _json_response(500, {"ok": False, "error": f"Критическая ошибка функции: {str(e)[:180]}"}, "*")
+
+
+def _handler_inner(event, context):
     cfg = _get_env_config()
     origin = cfg["allowed_origin"]
     method = (event.get("httpMethod") or "GET").upper()
