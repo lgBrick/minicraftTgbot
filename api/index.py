@@ -48,10 +48,43 @@ def _require_admin():
     return user, None
 
 
+@app.errorhandler(404)
+def handle_404(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": f"API route not found: {request.method} {request.path}"}), 404
+    return "Not Found", 404
+
+
+@app.errorhandler(405)
+def handle_405(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": f"Method not allowed: {request.method} {request.path}"}), 405
+    return "Method Not Allowed", 405
+
+
+@app.errorhandler(500)
+def handle_500(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": f"Internal server error: {str(e)[:160]}"}), 500
+    return "Internal Server Error", 500
+
+
 @app.route("/miniapp", methods=["GET"])
 @app.route("/miniapp/", methods=["GET"])
 def serve_miniapp():
     return send_from_directory(MINIAPP_DIR, "index.html")
+
+
+def _dispatch_admin_action(action):
+    if action == "overview":
+        return admin_overview()
+    if action == "balance":
+        return admin_balance()
+    if action == "delete_chats":
+        if request.method != "POST":
+            return jsonify({"ok": False, "error": "Для delete_chats нужен POST"}), 405
+        return admin_delete_chats()
+    return jsonify({"ok": False, "error": f"Неизвестное действие: {action}"}), 400
 
 
 @app.route("/api/admin/overview", methods=["GET"])
@@ -108,9 +141,17 @@ def admin_delete_chats():
         return jsonify({"ok": False, "error": f"Ошибка удаления: {str(e)[:160]}"}), 500
 
 
-@app.route("/", methods=["POST"])
-@app.route("/api/index.py", methods=["POST"])
+@app.route("/", methods=["GET", "POST"])
+@app.route("/api/index.py", methods=["GET", "POST"])
 def webhook():
+    # Прямой роутинг Admin API через ?action=... (не зависит от того, как Vercel переписывает PATH_INFO)
+    action = (request.args.get("action") or "").strip().lower()
+    if action:
+        return _dispatch_admin_action(action)
+
+    if request.method != "POST":
+        return jsonify({"ok": False, "error": f"Method not allowed: {request.method} {request.path}"}), 405
+
     if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
         return "Forbidden", 403
 

@@ -874,6 +874,19 @@
       return (tg && tg.initData) ? tg.initData : "";
     }
 
+    function getApiUrl(action) {
+      const qs = new URLSearchParams(window.location.search);
+      const customApi = (qs.get("api") || "").trim();
+      if (customApi) {
+        const sep = customApi.includes("?") ? "&" : "?";
+        return `${customApi}${sep}action=${encodeURIComponent(action)}`;
+      }
+      if (window.location.hostname.endsWith("functions.yandexcloud.net")) {
+        return `${window.location.origin}${window.location.pathname}?action=${encodeURIComponent(action)}`;
+      }
+      return `/api/index.py?action=${encodeURIComponent(action)}`;
+    }
+
     async function apiFetch(url, options = {}) {
       const headers = Object.assign(
         { "X-Telegram-Init-Data": getInitData() },
@@ -883,10 +896,14 @@
         headers["Content-Type"] = "application/json";
       }
       const resp = await fetch(url, Object.assign({}, options, { headers }));
+      const rawText = await resp.text();
       let data = null;
       try {
-        data = await resp.json();
-      } catch (_) {}
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {
+        const snippet = rawText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+        data = { ok: false, error: `HTTP ${resp.status}${snippet ? `: ${snippet}` : ""}` };
+      }
       return { ok: resp.ok, status: resp.status, data };
     }
 
@@ -1128,7 +1145,7 @@
       if (state.busy) return;
       setBusy(true);
       try {
-        const res = await apiFetch("/api/admin/chats/delete", {
+        const res = await apiFetch(getApiUrl("delete_chats"), {
           method: "POST",
           body: JSON.stringify({ mode, chat_ids: chatIds, clear_usage: clearUsage }),
         });
@@ -1167,7 +1184,7 @@
       }
       if (!silent) setBusy(true);
       try {
-        const res = await apiFetch("/api/admin/overview");
+        const res = await apiFetch(getApiUrl("overview"));
         if (res.status === 401 || res.status === 403) {
           showAuthError("Доступ закрыт", res.data?.error || "Нет прав доступа");
           return;
