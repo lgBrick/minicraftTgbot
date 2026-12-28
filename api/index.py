@@ -19,6 +19,8 @@ from bot.config import (  # noqa: E402
     BOT_USERNAME_LOWER,
     DEDUP_TTL_SECONDS,
     DEEPSEEK_API_KEY,
+    GAMES_CMD,
+    HELP_CMD,
     OPROS_CMD,
     SECRET_CLEAR_CMD,
     SECRET_STATS_CMD,
@@ -30,6 +32,8 @@ from bot.handlers.admin import (  # noqa: E402
     handle_clear_db,
     handle_db_stats,
 )
+from bot.handlers.games import handle_games_command  # noqa: E402
+from bot.handlers.help import handle_help_command  # noqa: E402
 from bot.handlers.mention import handle_mention  # noqa: E402
 from bot.handlers.polls import handle_opros_command, handle_poll_answer  # noqa: E402
 from bot.keys import dedup_key  # noqa: E402
@@ -39,6 +43,7 @@ from bot.services.admin_core import (  # noqa: E402
     fetch_deepseek_balance,
     validate_telegram_init_data,
 )
+from bot.services.games import is_quick_games_request  # noqa: E402
 from bot.services.parser import extract_trigger_text  # noqa: E402
 from bot.storage.redis_helpers import UpstashSdkAdapter  # noqa: E402
 
@@ -52,6 +57,18 @@ OPROS_CMD_PATTERN = re.compile(
 )
 ADMIN_CMD_PATTERN = re.compile(
     rf"^{re.escape(ADMIN_CMD)}(?:@{re.escape(BOT_HANDLE)})?$",
+    flags=re.IGNORECASE,
+)
+GAMES_CMD_PATTERN = re.compile(
+    rf"^{re.escape(GAMES_CMD)}(?:@([a-z0-9_]+))?(?:\s|$)",
+    flags=re.IGNORECASE,
+)
+HELP_CMD_PATTERN = re.compile(
+    rf"^{re.escape(HELP_CMD)}(?:@([a-z0-9_]+))?(?:\s|$)",
+    flags=re.IGNORECASE,
+)
+START_GAMES_PATTERN = re.compile(
+    rf"^/start(?:@{re.escape(BOT_HANDLE)})?\s+games$",
     flags=re.IGNORECASE,
 )
 
@@ -225,6 +242,24 @@ def webhook():
             if ADMIN_CMD_PATTERN.match(cmd):
                 handle_admin_command(message, request_base_url=request.host_url)
                 return "OK", 200
+            if START_GAMES_PATTERN.match(cmd):
+                if _is_first_delivery(message.chat.id, message.message_id):
+                    handle_games_command(message)
+                return "OK", 200
+
+        help_match = HELP_CMD_PATTERN.match(cmd)
+        if help_match:
+            target_bot = (help_match.group(1) or "").lower()
+            if (not target_bot or target_bot == BOT_HANDLE) and _is_first_delivery(message.chat.id, message.message_id):
+                handle_help_command(message)
+            return "OK", 200
+
+        games_match = GAMES_CMD_PATTERN.match(cmd)
+        if games_match:
+            target_bot = (games_match.group(1) or "").lower()
+            if (not target_bot or target_bot == BOT_HANDLE) and _is_first_delivery(message.chat.id, message.message_id):
+                handle_games_command(message)
+            return "OK", 200
 
         opros_match = OPROS_CMD_PATTERN.match(cmd)
         if opros_match:
@@ -237,6 +272,10 @@ def webhook():
             return "OK", 200
 
         if not _is_first_delivery(message.chat.id, message.message_id):
+            return "OK", 200
+
+        if is_quick_games_request(full_text):
+            handle_games_command(message)
             return "OK", 200
 
         handle_mention(message, raw_msg)

@@ -20,6 +20,7 @@ Telegram-бот на `pyTelegramBotAPI` + `Flask` (Vercel Serverless) + DeepSeek
 │   ├── services/             # Бизнес-логика (без Flask и bot.reply_to)
 │   │   ├── parser.py         # Парсинг сообщений, rich_message, цитат, превью, опросов
 │   │   ├── polls.py          # Валидация опросов, /opros, [CREATE_POLL], форматирование
+│   │   ├── games.py          # Быстрые триггеры, [SEND_GAMES], выбор кнопки Arcade
 │   │   ├── media.py          # Параллельная загрузка фото + сборка multimodal payload
 │   │   ├── llm.py            # Вызов DeepSeek API и обработка ошибок
 │   │   └── admin_core.py     # Общая stdlib-логика админки (Vercel + Yandex Cloud)
@@ -27,6 +28,8 @@ Telegram-бот на `pyTelegramBotAPI` + `Flask` (Vercel Serverless) + DeepSeek
 │       ├── telegram_ui.py    # edit_safe (отправка/редактирование HTML с fallback)
 │       ├── mention.py        # Ответ на @упоминание
 │       ├── polls.py          # /opros, poll_answer, send_poll_and_save
+│       ├── games.py          # /games, /start games, кнопка портала мини-игр Arcade
+│       ├── help.py           # /help (справка по командам)
 │       └── admin.py          # /admin, /db_stats, /clear_all
 ├── public/miniapp/           # Фронтенд админ-панели (HTML / CSS / JS раздельно)
 │   ├── index.html

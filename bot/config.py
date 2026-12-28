@@ -39,6 +39,13 @@ SECRET_CLEAR_CMD = "/clear_all"
 SECRET_STATS_CMD = "/db_stats"
 ADMIN_CMD = "/admin"
 OPROS_CMD = "/opros"
+GAMES_CMD = "/games"
+HELP_CMD = "/help"
+
+# Внешний портал мини-игр (bot_test на GitHub Pages)
+GAMES_WEBAPP_URL = clean_env(os.getenv("GAMES_WEBAPP_URL"), "https://lgbrick.github.io/bot_test/")
+GAMES_DIRECT_LINK = clean_env(os.getenv("GAMES_DIRECT_LINK"))  # Direct Link из @BotFather (/newapp) для групп
+GAMES_BUTTON_TEXT = clean_env(os.getenv("GAMES_BUTTON_TEXT"), "🎮 Играть")
 
 # Модель и параметры генерации DeepSeek
 MODEL_NAME = clean_env(os.getenv("DEEPSEEK_MODEL"), "deepseek-flash")

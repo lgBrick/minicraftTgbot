@@ -7,9 +7,11 @@ from datetime import datetime
 
 from bot.clients import bot
 from bot.config import BOT_USERNAME_LOWER, MAX_PHOTOS, MSK_TZ, PROMPT_MAX_CHARS
+from bot.handlers.games import build_games_markup
 from bot.handlers.polls import send_poll_and_save
 from bot.handlers.telegram_ui import edit_safe
 from bot.prompts import THINKING_PHRASES
+from bot.services.games import extract_send_games_from_reply
 from bot.services.llm import format_llm_error, generate_chat_reply
 from bot.services.media import build_multimodal_payload
 from bot.services.parser import (
@@ -183,10 +185,13 @@ def handle_mention(message, raw_msg=None):
             )
             record_token_usage(message.chat.id, usage)
 
+        raw_reply_text, wants_games = extract_send_games_from_reply(raw_reply_text)
+        games_markup = build_games_markup(message.chat.type) if wants_games else None
+
         visible_text, poll_spec, poll_parse_err = extract_create_poll_from_reply(raw_reply_text)
         if poll_spec:
             comment_text = visible_text or "Запилил опрос, погнали голосовать 👇"
-            edit_safe(message.chat.id, sent_msg.message_id, comment_text)
+            edit_safe(message.chat.id, sent_msg.message_id, comment_text, reply_markup=games_markup)
             compact_spec = {
                 "question": poll_spec["question"],
                 "options": poll_spec["options"],
@@ -220,10 +225,11 @@ def handle_mention(message, raw_msg=None):
             err_note = "\n\n⚠️ Не смог корректно собрать параметры опроса — попробуй уточнить варианты или используй /opros."
             final_text = (visible_text + err_note).strip()
             save_to_history(message.chat.id, text_for_history, visible_text or "Не удалось создать опрос.")
-            edit_safe(message.chat.id, sent_msg.message_id, final_text)
+            edit_safe(message.chat.id, sent_msg.message_id, final_text, reply_markup=games_markup)
         else:
-            save_to_history(message.chat.id, text_for_history, raw_reply_text)
-            edit_safe(message.chat.id, sent_msg.message_id, raw_reply_text)
+            final_reply = raw_reply_text or ("Лови мини-игры Arcade — жми кнопку ниже 👇" if wants_games else "")
+            save_to_history(message.chat.id, text_for_history, final_reply)
+            edit_safe(message.chat.id, sent_msg.message_id, final_reply, reply_markup=games_markup)
 
     except Exception as e:
         edit_safe(message.chat.id, sent_msg.message_id, format_llm_error(e))
