@@ -1,7 +1,10 @@
+"""Параллельная загрузка фото из Telegram и сборка мультимодального payload для DeepSeek."""
+
 import base64
 from concurrent.futures import ThreadPoolExecutor
 
-from bot.config import MAX_PHOTOS, PHOTO_DOWNLOAD_WORKERS, PROMPT_MAX_CHARS, bot
+from bot.clients import bot
+from bot.config import MAX_PHOTOS, PHOTO_DOWNLOAD_WORKERS, PROMPT_MAX_CHARS
 
 
 def _download_single_photo(file_id):
@@ -15,7 +18,7 @@ def _download_single_photo(file_id):
 
 
 def download_photos_parallel(file_ids):
-    """Параллельно скачивает уникальные фото из Telegram и возвращает словарь {file_id: base64}"""
+    """Параллельно скачивает уникальные фото из Telegram и возвращает словарь {file_id: base64}."""
     unique_ids = list(dict.fromkeys(fid for fid in file_ids if fid))
     if not unique_ids:
         return {}
@@ -40,10 +43,9 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS, max_text_chars=PRO
     for seg in segments:
         if seg["type"] == "photo":
             fid = seg.get("file_id")
-            if fid and fid not in seen_fetch_ids:
-                if len(photo_ids_to_fetch) < max_photos:
-                    photo_ids_to_fetch.append(fid)
-                    seen_fetch_ids.add(fid)
+            if fid and fid not in seen_fetch_ids and len(photo_ids_to_fetch) < max_photos:
+                photo_ids_to_fetch.append(fid)
+                seen_fetch_ids.add(fid)
 
     downloaded_map = download_photos_parallel(photo_ids_to_fetch)
 
@@ -64,9 +66,7 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS, max_text_chars=PRO
 
     def append_model_text(value):
         nonlocal remaining_chars
-        if not value:
-            return
-        if remaining_chars <= 0:
+        if not value or remaining_chars <= 0:
             return
         if len(value) <= remaining_chars:
             text_buffer.append(value)
@@ -121,7 +121,7 @@ def build_multimodal_payload(segments, max_photos=MAX_PHOTOS, max_text_chars=PRO
 
             content_blocks.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"}
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"},
             })
             attached_photos += 1
 

@@ -1,37 +1,43 @@
+"""Обработчик @упоминания бота в чате."""
+
 import json
 import random
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
-from bot.config import (
-    BOT_USERNAME_LOWER,
-    DEEPSEEK_EXTRA_BODY,
-    MAX_OUTPUT_TOKENS,
-    MAX_PHOTOS,
-    MODEL_NAME,
-    PROMPT_MAX_CHARS,
-    SYSTEM_PROMPT,
-    THINKING_PHRASES,
-    bot,
-    client,
+from bot.clients import bot
+from bot.config import BOT_USERNAME_LOWER, MAX_PHOTOS, MSK_TZ, PROMPT_MAX_CHARS
+from bot.handlers.polls import send_poll_and_save
+from bot.handlers.telegram_ui import edit_safe
+from bot.prompts import THINKING_PHRASES
+from bot.services.llm import format_llm_error, generate_chat_reply
+from bot.services.media import build_multimodal_payload
+from bot.services.parser import (
+    extract_message_segments,
+    get_user_label,
+    is_real_reply,
+    segments_to_plain_text,
 )
-from bot.formatting import edit_safe
-from bot.media import build_multimodal_payload
-from bot.parser import extract_message_segments, get_user_label, is_real_reply, segments_to_plain_text
-from bot.polls import extract_create_poll_from_reply, send_poll_and_save
-from bot.storage import load_chat_history, record_token_usage, save_chat_meta, save_to_history
+from bot.services.polls import extract_create_poll_from_reply
+from bot.storage.chat_store import (
+    load_chat_history,
+    record_token_usage,
+    save_chat_meta,
+    save_to_history,
+)
+from bot.storage.poll_store import load_poll_votes
 
 
 def _normalize_for_compare(text):
-    """Убирает разметку бота, чтобы сравнить текст из истории Redis с plain-текстом из Telegram"""
+    """Убирает разметку бота, чтобы сравнить текст из истории Redis с plain-текстом из Telegram."""
     if not text:
         return ""
-    cleaned = re.sub(r'\[/?QUOTE\]|\*\*|`', '', text)
+    cleaned = re.sub(r"\[/?QUOTE\]|\*\*|`", "", text)
     return " ".join(cleaned.split())
 
 
 def _cap_segments_text(segments, max_chars):
-    """Ограничивает суммарный текст в сегментах (не трогая фото-сегменты)"""
+    """Ограничивает суммарный текст в сегментах (не трогая фото-сегменты)."""
     if max_chars <= 0:
         return [seg for seg in segments if seg.get("type") != "text"]
     remaining = max_chars
@@ -55,7 +61,12 @@ def _cap_segments_text(segments, max_chars):
 def handle_mention(message, raw_msg=None):
     save_chat_meta(message.chat)
     history = load_chat_history(message.chat.id)
-    user_segments = extract_message_segments(message, raw_msg, strip_bot_mention=True)
+    user_segments = extract_message_segments(
+        message,
+        raw_msg,
+        strip_bot_mention=True,
+        votes_loader=load_poll_votes,
+    )
     reply_segments = []
     reply_author = ""
     skip_reply_in_history = False
@@ -65,7 +76,11 @@ def handle_mention(message, raw_msg=None):
     if is_real_reply(message):
         orig = message.reply_to_message
         raw_reply = raw_msg.get("reply_to_message") if isinstance(raw_msg, dict) else None
-        reply_segments = extract_message_segments(orig, raw_reply)
+        reply_segments = extract_message_segments(
+            orig,
+            raw_reply,
+            votes_loader=load_poll_votes,
+        )
         reply_author = get_user_label(orig.from_user)
 
         orig_username = (getattr(orig.from_user, "username", None) or "").lower()
@@ -88,7 +103,7 @@ def handle_mention(message, raw_msg=None):
                     "не передал боту (например, стикер, голосовое, кружок или неподдерживаемое вложение). "
                     "Скажи пользователю прямо, что не видишь содержимое этого сообщения, "
                     "и попроси переслать текст или картинку.]"
-                )
+                ),
             }]
 
     if not user_segments and not reply_segments:
@@ -97,9 +112,9 @@ def handle_mention(message, raw_msg=None):
 
     sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
 
-    # Актуальная дата и время по МСК в самом сообщении пользователя (кэш SYSTEM_PROMPT не сбрасывается)
+    # Актуальная дата и время по МСК в сообщении пользователя (кэш SYSTEM_PROMPT не сбрасывается)
     days_ru = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-    msk_dt = datetime.now(timezone(timedelta(hours=3)))
+    msk_dt = datetime.now(MSK_TZ)
     msk_now = f"{msk_dt.strftime('%d.%m.%Y %H:%M')} {days_ru[msk_dt.weekday()]}"
 
     sender_name = get_user_label(message.from_user)
@@ -124,7 +139,7 @@ def handle_mention(message, raw_msg=None):
             prompt_segments.append({
                 "type": "text",
                 "text": "[В ответ на твоё прошлое сообщение выше]",
-                "skip_history": True
+                "skip_history": True,
             })
         else:
             user_text_len = sum(len(s.get("text") or "") for s in user_segments if s["type"] == "text")
@@ -133,7 +148,7 @@ def handle_mention(message, raw_msg=None):
             prompt_segments.append({
                 "type": "text",
                 "text": f"[Реплай на {reply_author}]:",
-                "skip_history": skip_reply_in_history
+                "skip_history": skip_reply_in_history,
             })
             for seg in bounded_reply:
                 prompt_segments.append({**seg, "skip_history": skip_reply_in_history})
@@ -147,28 +162,17 @@ def handle_mention(message, raw_msg=None):
             prompt_segments.append({
                 "type": "text",
                 "text": "Посмотри, что на нём, и прокомментируй.",
-                "skip_history": True
+                "skip_history": True,
             })
         prompt_segments.extend(user_segments)
     else:
         prompt_segments.append({"type": "text", "text": f"[{msk_now} | {sender_name}]"})
 
     content_for_model, text_for_history = build_multimodal_payload(prompt_segments, max_photos=MAX_PHOTOS)
-    current_user_msg = {"role": "user", "content": content_for_model}
-
-    # SYSTEM_PROMPT статичный + история с пакетной очисткой -> стабильный Cache Hit
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + [current_user_msg]
 
     try:
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=messages,
-            max_tokens=MAX_OUTPUT_TOKENS,
-            extra_body=DEEPSEEK_EXTRA_BODY
-        )
+        raw_reply_text, usage = generate_chat_reply(history, content_for_model)
 
-        # Логируем расход токенов в Vercel и сохраняем счётчики в Redis для Mini App
-        usage = getattr(response, "usage", None)
         if usage:
             cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
             cache_miss = getattr(usage, "prompt_cache_miss_tokens", None)
@@ -178,9 +182,6 @@ def handle_mention(message, raw_msg=None):
                 f"completion={usage.completion_tokens}, total={usage.total_tokens}"
             )
             record_token_usage(message.chat.id, usage)
-
-        msg = response.choices[0].message
-        raw_reply_text = (msg.content or "").strip() or "Бля, чё-то я завис и ничего не придумал. Напиши еще раз. 🤷‍♂️"
 
         visible_text, poll_spec, poll_parse_err = extract_create_poll_from_reply(raw_reply_text)
         if poll_spec:
@@ -205,14 +206,14 @@ def handle_mention(message, raw_msg=None):
                     chat_id=message.chat.id,
                     spec=poll_spec,
                     reply_to_message_id=message.message_id,
-                    message_thread_id=getattr(message, "message_thread_id", None)
+                    message_thread_id=getattr(message, "message_thread_id", None),
                 )
             except Exception as poll_err:
                 bot.send_message(
                     chat_id=message.chat.id,
                     text=f"⚠️ Комментарий оставил, но Telegram не дал отправить опрос: {str(poll_err)[:120]}",
                     reply_to_message_id=message.message_id,
-                    message_thread_id=getattr(message, "message_thread_id", None)
+                    message_thread_id=getattr(message, "message_thread_id", None),
                 )
             save_to_history(message.chat.id, text_for_history, history_assistant_text)
         elif poll_parse_err:
@@ -225,14 +226,4 @@ def handle_mention(message, raw_msg=None):
             edit_safe(message.chat.id, sent_msg.message_id, raw_reply_text)
 
     except Exception as e:
-        err = str(e).lower()
-        if "429" in err or "rate_limit" in err:
-            err_msg = "⚠️ Бля, упёрся в лимит запросов DeepSeek. Подожди немного и попробуй снова."
-        elif "402" in err or "balance" in err or "insufficient" in err:
-            err_msg = "💸 Бабки на балансе DeepSeek кончились. Админ, иди закинь пару баксов на API."
-        elif "401" in err or "403" in err or "authentication" in err:
-            err_msg = "🚫 DeepSeek не пускает по ключу. Админ, проверь DEEPSEEK_API_KEY."
-        else:
-            err_msg = f"❌ Какая-то неведомая хуйня сломалась в мозгах: {str(e)[:120]}..."
-
-        edit_safe(message.chat.id, sent_msg.message_id, err_msg)
+        edit_safe(message.chat.id, sent_msg.message_id, format_llm_error(e))

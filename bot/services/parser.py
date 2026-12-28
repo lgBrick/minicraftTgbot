@@ -1,12 +1,14 @@
+"""Чистый парсер входящих Telegram-сообщений (текст, фото, rich_message, цитаты, превью, опросы)."""
+
 import re
 
 from bot.config import ATTACHMENT_DESC_MAX_CHARS, BOT_USERNAME
-from bot.formatting import safe_text
-from bot.polls import extract_poll_dict, format_poll_segment
+from bot.services.polls import extract_poll_dict, format_poll_segment
+from bot.utils import format_user_label, safe_text
 
 
 def _get_raw_dict(message, raw_msg=None):
-    """Возвращает сырой словарь сообщения (приоритет у оригинального JSON из вебхука)"""
+    """Возвращает сырой словарь сообщения (приоритет у оригинального JSON из вебхука)."""
     if isinstance(raw_msg, dict):
         return raw_msg
     if message and hasattr(message, "to_dict"):
@@ -18,7 +20,7 @@ def _get_raw_dict(message, raw_msg=None):
 
 
 def _pick_medium_file_id(photo_sizes):
-    """Выбирает file_id среднего/оптимального разрешения (~800px) из массива PhotoSize"""
+    """Выбирает file_id среднего/оптимального разрешения (~800px) из массива PhotoSize."""
     if not isinstance(photo_sizes, list) or not photo_sizes:
         return None
     target = photo_sizes[-2] if len(photo_sizes) >= 2 else photo_sizes[-1]
@@ -31,7 +33,6 @@ def _extract_rich_block_segments(blocks):
     """
     Рекурсивно разбирает блоки Telegram RichMessage в упорядоченный список сегментов:
     {"type": "text", "text": "..."} и {"type": "photo", "file_id": "...", "caption": "..."}.
-    Сохраняет точное положение каждой картинки относительно текста.
     """
     segments = []
     if not isinstance(blocks, list):
@@ -124,10 +125,11 @@ def _extract_rich_block_segments(blocks):
     return segments
 
 
-def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
+def extract_message_segments(message, raw_msg=None, strip_bot_mention=False, votes_loader=None):
     """
     Извлекает упорядоченные текстовые и фото-сегменты из обычного сообщения,
     встроенной статьи (rich_message), цитаты, превью, опроса и вложений.
+    votes_loader: опциональная функция (poll_id) -> {option_idx: [names...]} для открытых опросов.
     """
     if not message and not raw_msg:
         return []
@@ -159,7 +161,7 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
             if rich.get("is_partial"):
                 segments.append({
                     "type": "text",
-                    "text": "[Статья слишком длинная — Telegram передал боту только начало]"
+                    "text": "[Статья слишком длинная — Telegram передал боту только начало]",
                 })
         except Exception as e:
             print(f"Ошибка парсинга rich_message: {e}")
@@ -209,7 +211,10 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
     # Опрос Telegram (poll)
     poll_dict = extract_poll_dict(message, raw_dict)
     if poll_dict:
-        poll_text = format_poll_segment(poll_dict)
+        poll_id = poll_dict.get("id")
+        is_anonymous = bool(poll_dict.get("is_anonymous", True))
+        votes = votes_loader(poll_id) if (votes_loader and poll_id and not is_anonymous) else {}
+        poll_text = format_poll_segment(poll_dict, votes_by_option=votes)
         if poll_text:
             segments.append({"type": "text", "text": poll_text, "is_poll": True})
 
@@ -231,7 +236,7 @@ def extract_message_segments(message, raw_msg=None, strip_bot_mention=False):
 
 
 def segments_to_plain_text(segments):
-    """Собирает весь текст (включая подписи к фото) из сегментов для проверок и поиска упоминаний"""
+    """Собирает весь текст (включая подписи к фото) из сегментов для проверок и поиска упоминаний."""
     parts = []
     for seg in segments:
         if seg["type"] == "text" and seg.get("text"):
@@ -277,18 +282,8 @@ def extract_trigger_text(message, raw_msg=None):
     return "\n".join(parts).strip()
 
 
-def extract_full_text(message, raw_msg=None):
-    return segments_to_plain_text(extract_message_segments(message, raw_msg))
-
-
 def get_user_label(user):
-    if not user:
-        return "Неизвестный"
-    first = (user.first_name or "").strip()
-    if user.username:
-        return f"{first} (@{user.username})" if first else f"@{user.username}"
-    name = f"{first} {user.last_name or ''}".strip()
-    return name or "Чувак"
+    return format_user_label(user)
 
 
 def is_real_reply(message):
