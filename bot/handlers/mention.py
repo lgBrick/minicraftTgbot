@@ -11,6 +11,11 @@ from bot.handlers.games import build_games_markup
 from bot.handlers.polls import send_poll_and_save
 from bot.handlers.telegram_ui import edit_safe
 from bot.prompts import THINKING_PHRASES
+from bot.services.asr import (
+    extract_audio_info,
+    format_duration,
+    transcribe_telegram_audio,
+)
 from bot.services.games import extract_send_games_from_reply
 from bot.services.llm import format_llm_error, generate_chat_reply
 from bot.services.media import build_multimodal_payload
@@ -74,6 +79,7 @@ def handle_mention(message, raw_msg=None):
     skip_reply_in_history = False
     is_reply_to_self = False
     reply_has_poll = False
+    sent_msg = None
 
     if is_real_reply(message):
         orig = message.reply_to_message
@@ -90,6 +96,58 @@ def handle_mention(message, raw_msg=None):
             orig.from_user and orig.from_user.is_bot and orig_username == BOT_USERNAME_LOWER.lstrip("@")
         )
 
+        # Распознаём голосовое сообщение или кружочек, на который ответили
+        audio_info = extract_audio_info(orig, raw_reply)
+        if audio_info:
+            status_text = "🎧 Слушаю кружочек…" if audio_info["kind"] == "video_note" else "🎧 Слушаю голосовое…"
+            sent_msg = bot.reply_to(message, status_text)
+            dur_str = format_duration(audio_info.get("duration"))
+            header = f"{audio_info['label']} ({dur_str})" if dur_str else audio_info["label"]
+
+            transcript, asr_err = transcribe_telegram_audio(audio_info)
+            if transcript:
+                reply_segments.append({
+                    "type": "text",
+                    "text": f"[{header}]: {transcript}",
+                })
+            elif asr_err is None:
+                reply_segments.append({
+                    "type": "text",
+                    "text": f"[{header} — речь не распознана или в записи тишина]",
+                    "skip_history": True,
+                })
+            elif asr_err == "not_configured":
+                reply_segments.append({
+                    "type": "text",
+                    "text": (
+                        f"[Пользователь ответил на {audio_info['label'].lower()}, "
+                        "но сервис распознавания речи tinyasr ещё не настроен в переменных окружения. "
+                        "Скажи об этом коротко и предложи прислать текст.]"
+                    ),
+                    "skip_history": True,
+                })
+            elif asr_err.startswith("too_long:"):
+                reply_segments.append({
+                    "type": "text",
+                    "text": (
+                        f"[Пользователь ответил на слишком длинное {audio_info['label'].lower()} "
+                        f"({asr_err.split(':', 1)[1]}), оно превышает лимит распознавания. "
+                        "Скажи об этом коротко.]"
+                    ),
+                    "skip_history": True,
+                })
+            else:
+                print(f"[ASR error chat={message.chat.id}] {asr_err}")
+                reply_segments.append({
+                    "type": "text",
+                    "text": (
+                        f"[Пользователь ответил на {audio_info['label'].lower()}, "
+                        "но не удалось его расшифровать (ошибка сервиса или слишком большой файл). "
+                        "Скажи об этом коротко и попроси переслать текстом.]"
+                    ),
+                    "skip_history": True,
+                })
+
         # Своё сообщение всегда отдаём модели для анализа, но НЕ дублируем его в Redis
         # Исключение: реплай на опрос — сохраняем актуальный срез голосов в истории этого хода
         reply_has_poll = any(s.get("is_poll") for s in reply_segments)
@@ -102,7 +160,7 @@ def handle_mention(message, raw_msg=None):
                 "type": "text",
                 "text": (
                     "[Пользователь ответил на сообщение, содержимое которого Telegram Bot API "
-                    "не передал боту (например, стикер, голосовое, кружок или неподдерживаемое вложение). "
+                    "не передал боту (например, стикер, видео или неподдерживаемое вложение). "
                     "Скажи пользователю прямо, что не видишь содержимое этого сообщения, "
                     "и попроси переслать текст или картинку.]"
                 ),
@@ -112,7 +170,8 @@ def handle_mention(message, raw_msg=None):
         bot.reply_to(message, "Привет! Задай вопрос, скинь фото или тегни меня в ответе на сообщение 💡")
         return
 
-    sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
+    if sent_msg is None:
+        sent_msg = bot.reply_to(message, random.choice(THINKING_PHRASES))
 
     # Актуальная дата и время по МСК в сообщении пользователя (кэш SYSTEM_PROMPT не сбрасывается)
     days_ru = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -153,7 +212,8 @@ def handle_mention(message, raw_msg=None):
                 "skip_history": skip_reply_in_history,
             })
             for seg in bounded_reply:
-                prompt_segments.append({**seg, "skip_history": skip_reply_in_history})
+                seg_skip = bool(skip_reply_in_history or seg.get("skip_history"))
+                prompt_segments.append({**seg, "skip_history": seg_skip})
 
     if user_segments:
         has_user_text = any(s["type"] == "text" for s in user_segments)

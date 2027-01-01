@@ -47,6 +47,13 @@ GAMES_WEBAPP_URL = clean_env(os.getenv("GAMES_WEBAPP_URL"), "https://lgbrick.git
 GAMES_DIRECT_LINK = clean_env(os.getenv("GAMES_DIRECT_LINK"))  # Direct Link из @BotFather (/newapp) для групп
 GAMES_BUTTON_TEXT = clean_env(os.getenv("GAMES_BUTTON_TEXT"), "🎮 Играть")
 
+# Внешний сервис распознавания речи tinyasr (Yandex Cloud Function)
+TINYASR_URL = clean_env(os.getenv("TINYASR_URL"))
+TINYASR_SECRET = clean_env(os.getenv("TINYASR_SECRET"))
+TINYASR_TIMEOUT_SECONDS = _int_env("TINYASR_TIMEOUT_SECONDS", 40)
+TINYASR_MAX_INLINE_BYTES = 2_400_000  # 2.4 МБ -> ~3.2 МБ base64 (ниже лимита 3.5 МБ YC Functions)
+TINYASR_MAX_DURATION_SECONDS = _int_env("TINYASR_MAX_DURATION_SECONDS", 600)  # 10 минут (0 = без лимита)
+
 # Модель и параметры генерации DeepSeek
 MODEL_NAME = clean_env(os.getenv("DEEPSEEK_MODEL"), "deepseek-flash")
 DEEPSEEK_TIMEOUT_SECONDS = 45.0  # Запас 15 сек до maxDuration: 60 в vercel.json
