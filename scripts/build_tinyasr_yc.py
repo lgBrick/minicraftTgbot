@@ -15,6 +15,7 @@
 
 import pathlib
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -44,17 +45,36 @@ PACKAGES = [
 ]
 
 
+def _build_ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return None
+
+
 def download_models():
     MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ssl_ctx = _build_ssl_context()
+    curl_bin = shutil.which("curl")
+
     for filename, url in MODELS:
         dest = MODELS_CACHE_DIR / filename
         if dest.exists() and dest.stat().st_size > 100_000:
             print(f"[cache] {filename} ({dest.stat().st_size / 1048576:.2f} МБ)")
             continue
         print(f"[download] {url} ...")
-        req = urllib.request.Request(url, headers={"User-Agent": "tinyasr-yc-builder"})
-        with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
-            shutil.copyfileobj(resp, f)
+        if ssl_ctx is not None:
+            req = urllib.request.Request(url, headers={"User-Agent": "tinyasr-yc-builder"})
+            with urllib.request.urlopen(req, timeout=180, context=ssl_ctx) as resp, open(dest, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        elif curl_bin:
+            # На macOS системный python.org часто не видит CA-сертификаты, а curl использует системное хранилище
+            subprocess.run([curl_bin, "-fSL", "--retry", "2", "-o", str(dest), url], check=True)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "tinyasr-yc-builder"})
+            with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
+                shutil.copyfileobj(resp, f)
         print(f"[saved] {dest} ({dest.stat().st_size / 1048576:.2f} МБ)")
 
 
